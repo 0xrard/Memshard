@@ -522,8 +522,8 @@ async fn down(cli: &Cli, list_only: bool) -> Result<()> {
 
 async fn tenant_ingest(cli: &Cli, name: &str, file: &std::path::Path) -> Result<()> {
     let name = validate_tenant_name(name)?;
-    let jsonl = std::fs::read(file).with_context(|| format!("read {}", file.display()))?;
     if hold::is_held(&cli.state_dir, &name) {
+        let jsonl = std::fs::read(file).with_context(|| format!("read {}", file.display()))?;
         let id = hold::enqueue(&cli.state_dir, &name, &String::from_utf8_lossy(&jsonl))?;
         let done = hold::wait_done(
             &cli.state_dir,
@@ -546,10 +546,10 @@ async fn tenant_ingest(cli: &Cli, name: &str, file: &std::path::Path) -> Result<
         .get(&name)
         .cloned()
         .with_context(|| format!("unknown tenant {name}"))?;
-    let export = overlay::ingest_bytes(
+    let export = overlay::ingest_path(
         cluster.as_ref(),
         &record.machine_id,
-        &jsonl,
+        file,
         &state.run_id,
         cli.warm_health_secs,
     )

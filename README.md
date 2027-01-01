@@ -202,7 +202,7 @@ export VIRTAX_API_KEY="$(cat .virtax-state/api-key)"
 ./target/release/memshard index build --dataset-gib 2.5 --memory-gib 4
 ```
 
-5. Add a tenant:
+5. Add a tenant. The command prints an access token once; store it as `TOKEN`:
 
 ```bash
 ./target/release/memshard tenant add acme
@@ -218,7 +218,7 @@ export VIRTAX_API_KEY="$(cat .virtax-state/api-key)"
 
 ```bash
 ./target/release/memshard serve --listen 127.0.0.1:8080
-curl 'http://127.0.0.1:8080/t/acme/query?q=alpha'
+curl -H "Authorization: Bearer $TOKEN" 'http://127.0.0.1:8080/t/acme/query?q=alpha'
 ```
 
 8. Status:
@@ -292,9 +292,9 @@ The API key file is `.virtax-state/api-key`. The `export` above reads it without
 
 ## Private tenant data (validation pending)
 
-Live validation of this path is pending. Default `bench`, `refresh`, and hibernate behaviour is unchanged unless you opt in.
+Live validation of the memory-overhead and hold-queue fixes is pending. Default `bench`, `refresh`, and hibernate behaviour is unchanged unless you opt in.
 
-Each tenant keeps the shared warm base index read-only and adds a small private overlay: a RAM Tantivy index plus an append-only JSONL file on that tenant VM's disk. Queries search base and private, merge by score, and tag each hit as `base` or `private`. `tenant add` mints a random access token and prints it once. State stores only a SHA-256 hash. The router requires `Authorization: Bearer <token>` on that tenant's query and ingest routes. `--no-auth` exists only for bench or a local demo.
+Each tenant keeps the shared warm base index read-only and adds a small private overlay: a RAM Tantivy index plus an append-only JSONL file on that tenant VM's disk. Queries search base and private, merge by score, and tag each hit as `base` or `private`. `tenant add` mints a random access token and prints it once. State stores only a SHA-256 hash. The router requires `Authorization: Bearer <token>` on that tenant's query, ingest, and health routes, and on `GET /tenants`. Unknown tenants return 401 when auth is on. Tenant health does not wake a hibernated VM. `--no-auth` exists only for bench or a local demo.
 
 ```bash
 ./target/release/memshard tenant add acme
@@ -308,9 +308,11 @@ curl -H "Authorization: Bearer $TOKEN" -X POST --data-binary @docs.jsonl 'http:/
 ./target/release/memshard status
 ```
 
-`memshard refresh` exports each tenant's private docs from the old fork, ingests them into the new fork, and checks count plus checksum before the route switches. If verification fails, refresh aborts and keeps the old fork. During that tenant's switch window the router holds ingest requests for up to 30 s, queries keep going to the old fork, and held writes are replayed onto the new fork after the switch.
+`memshard refresh` exports each tenant's private docs from the old fork, ingests them into the new fork, and checks count plus checksum before the route switches. If verification fails, refresh aborts and keeps the old fork. During that tenant's switch window the router holds ingest requests for up to 30 s, queries keep going to the old fork, and held writes are replayed onto the new fork after the switch. The hold flag is cleared before a final replay pass. Each held write is its own file; the router removes that file after it sees completion.
 
-Optional measurement flags, still pending a live run:
+Private ingest is chunked into 4 MiB batches. The guest private writer uses one thread and Tantivy's minimum budget, then drops the writer after each commit. `--private-docs-mib` reports host `memory_in_use` before ingest and after a short settle, plus host delta / private bytes. A 64 MiB guest `touch-mem` probe runs before bulk ingest and prints guest dirty/RSS against the host rise.
+
+Optional measurement flags:
 
 ```bash
 ./target/release/memshard bench --tenants 6 --dataset-gib 0.5 --memory-gib 2 --private-docs-mib 1

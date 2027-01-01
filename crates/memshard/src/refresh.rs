@@ -129,76 +129,60 @@ pub async fn refresh_generation_inner(cli: &Cli, dataset_gib: f64, drain_secs: u
             .get(&name)
             .cloned()
             .with_context(|| format!("missing tenant {name}"))?;
-        hold::set_hold(&cli.state_dir, &name, true)?;
-        let exported = overlay::export_private(
+        let mut hold_guard = hold::HoldGuard::acquire(&cli.state_dir, &name)?;
+        match rebase_tenant(
             cluster.as_ref(),
-            &old_tenant.machine_id,
-            &run_id,
-            cli.warm_health_secs,
-        )
-        .await?;
-        let resource_key = replacement_resource_key(&name, next_gen);
-        let mut record = start_tenant(
-            cluster.as_ref(),
+            cli,
             &live,
             &name,
-            &resource_key,
-            cli.warm_health_secs,
+            &old_tenant,
+            next_gen,
+            &run_id,
         )
-        .await?;
-        record.token_hash = old_tenant.token_hash.clone();
-        if exported.count > 0 {
-            if let Err(err) = overlay::ingest_bytes(
-                cluster.as_ref(),
-                &record.machine_id,
-                exported.jsonl.as_bytes(),
-                &run_id,
-                cli.warm_health_secs,
-            )
-            .await
-            {
-                let _ = remove_tenant(cluster.as_ref(), &run_id, &record).await;
-                let _ = hold::set_hold(&cli.state_dir, &name, false);
-                return Err(err.context(format!(
-                    "private rebase ingest failed for {name}; old fork kept"
-                )));
+        .await
+        {
+            Ok(record) => {
+                live.tenants.insert(name.clone(), record.clone());
+                live.save(&cli.state_dir)?;
+                println!("routing for {name} switched to generation {next_gen}");
+                replay_held(cluster.as_ref(), cli, &run_id, &name, &record.machine_id).await?;
+                hold_guard.release()?;
+                drain_held(cluster.as_ref(), cli, &run_id, &name, &record.machine_id).await?;
+                let left = inflight::wait_drained(
+                    &cli.state_dir,
+                    &old_tenant.machine_id,
+                    Duration::from_secs(drain_secs.max(1)),
+                )
+                .await?;
+                if left > 0 {
+                    println!(
+                        "drain grace expired for {name} with {left} in-flight queries; removing old fork"
+                    );
+                }
+                remove_tenant(cluster.as_ref(), &run_id, &old_tenant).await?;
+                println!("old fork for {name} removed");
+            }
+            Err(err) => {
+                let _ = replay_held(
+                    cluster.as_ref(),
+                    cli,
+                    &run_id,
+                    &name,
+                    &old_tenant.machine_id,
+                )
+                .await;
+                let _ = hold_guard.release();
+                let _ = drain_held(
+                    cluster.as_ref(),
+                    cli,
+                    &run_id,
+                    &name,
+                    &old_tenant.machine_id,
+                )
+                .await;
+                return Err(err);
             }
         }
-        let verified = overlay::export_private(
-            cluster.as_ref(),
-            &record.machine_id,
-            &run_id,
-            cli.warm_health_secs,
-        )
-        .await?;
-        if let Err(err) = verify_rebase(&exported, &verified) {
-            let _ = remove_tenant(cluster.as_ref(), &run_id, &record).await;
-            let _ = hold::set_hold(&cli.state_dir, &name, false);
-            return Err(err.context(format!(
-                "private rebase verification failed for {name}; old fork kept"
-            )));
-        }
-        record.private_docs = verified.count;
-        live.tenants.insert(name.clone(), record.clone());
-        live.save(&cli.state_dir)?;
-        println!("routing for {name} switched to generation {next_gen}");
-        let replayed = replay_held(cluster.as_ref(), cli, &run_id, &name, &record.machine_id).await;
-        hold::set_hold(&cli.state_dir, &name, false)?;
-        replayed?;
-        hold::clear_queue(&cli.state_dir, &name)?;
-        let left = inflight::wait_drained(
-            &cli.state_dir,
-            &old_tenant.machine_id,
-            Duration::from_secs(drain_secs.max(1)),
-        )
-        .await?;
-        if left > 0 {
-            println!(
-                "drain grace expired for {name} with {left} in-flight queries; removing old fork"
-            );
-        }
-        remove_tenant(cluster.as_ref(), &run_id, &old_tenant).await?;
-        println!("old fork for {name} removed");
     }
 
     live.save(&cli.state_dir)?;
@@ -207,6 +191,74 @@ pub async fn refresh_generation_inner(cli: &Cli, dataset_gib: f64, drain_secs: u
         old.point_id
     );
     Ok(())
+}
+
+async fn rebase_tenant(
+    cluster: &dyn ClusterApi,
+    cli: &Cli,
+    live: &GenerationState,
+    name: &str,
+    old_tenant: &crate::state::TenantRecord,
+    next_gen: u32,
+    run_id: &str,
+) -> Result<crate::state::TenantRecord> {
+    let exported = overlay::export_private(
+        cluster,
+        &old_tenant.machine_id,
+        run_id,
+        cli.warm_health_secs,
+    )
+    .await?;
+    let resource_key = replacement_resource_key(name, next_gen);
+    let mut record = start_tenant(cluster, live, name, &resource_key, cli.warm_health_secs).await?;
+    record.token_hash = old_tenant.token_hash.clone();
+    if exported.count > 0 {
+        if let Err(err) = overlay::ingest_bytes(
+            cluster,
+            &record.machine_id,
+            exported.jsonl.as_bytes(),
+            run_id,
+            cli.warm_health_secs,
+        )
+        .await
+        {
+            let _ = remove_tenant(cluster, run_id, &record).await;
+            return Err(err.context(format!(
+                "private rebase ingest failed for {name}; old fork kept"
+            )));
+        }
+    }
+    let verified =
+        overlay::export_private(cluster, &record.machine_id, run_id, cli.warm_health_secs).await?;
+    if let Err(err) = verify_rebase(&exported, &verified) {
+        let _ = remove_tenant(cluster, run_id, &record).await;
+        return Err(err.context(format!(
+            "private rebase verification failed for {name}; old fork kept"
+        )));
+    }
+    record.private_docs = verified.count;
+    Ok(record)
+}
+
+async fn drain_held(
+    cluster: &dyn ClusterApi,
+    cli: &Cli,
+    run_id: &str,
+    tenant: &str,
+    machine_id: &str,
+) -> Result<()> {
+    for _ in 0..40 {
+        replay_held(cluster, cli, run_id, tenant, machine_id).await?;
+        if hold::pending(&cli.state_dir, tenant).is_empty() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if hold::pending(&cli.state_dir, tenant).is_empty() {
+                return Ok(());
+            }
+        } else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    replay_held(cluster, cli, run_id, tenant, machine_id).await
 }
 
 async fn replay_held(
@@ -252,10 +304,18 @@ mod tests {
         assert!(src.contains("previous point"));
         assert!(src.contains("verify_rebase"));
         assert!(src.contains("old fork kept"));
-        let export = src.find("export_private").unwrap();
         let switch = src.find("routing for {name} switched").unwrap();
-        let replay = src.find("replay_held").unwrap();
-        assert!(export < switch && switch < replay);
+        let replay = src.find("replay_held(cluster.as_ref()").unwrap();
+        assert!(switch < replay);
+        assert!(src.contains("export_private"));
+        assert!(src.contains("HoldGuard::acquire"));
+        assert!(src.contains("hold_guard.release"));
+        assert!(src.contains("drain_held"));
+        let hold_src = include_str!("hold.rs");
+        assert!(!hold_src.contains("pub fn clear_queue"));
+        let release = src.find("hold_guard.release").unwrap();
+        let drain = src.find("drain_held(cluster.as_ref()").unwrap();
+        assert!(release < drain);
     }
 
     #[test]

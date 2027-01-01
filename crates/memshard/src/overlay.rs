@@ -40,6 +40,82 @@ pub fn verify_rebase(expected: &Export, actual: &Export) -> Result<()> {
     Ok(())
 }
 
+pub const INGEST_BATCH_BYTES: usize = 4 * 1024 * 1024;
+
+pub fn ingest_temp_path() -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!(
+        "/tmp/memshard-ingest-{}-{seq}-{nonce}.jsonl",
+        std::process::id()
+    )
+}
+
+pub fn chunk_jsonl(jsonl: &[u8], max_bytes: usize) -> Vec<Vec<u8>> {
+    let text = String::from_utf8_lossy(jsonl);
+    let max_bytes = max_bytes.max(1);
+    let mut chunks = Vec::new();
+    let mut current = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let extra = line.len() + 1;
+        if !current.is_empty() && current.len() + extra > max_bytes {
+            chunks.push(std::mem::take(&mut current));
+        }
+        current.extend_from_slice(line.as_bytes());
+        current.push(b'\n');
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+pub async fn ingest_path(
+    cluster: &dyn ClusterApi,
+    machine: &str,
+    path: &std::path::Path,
+    run_id: &str,
+    health_timeout_secs: u64,
+) -> Result<Export> {
+    use std::io::{BufRead, BufReader};
+    guest::wait_health(cluster, machine, run_id, health_timeout_secs).await?;
+    let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut batch = Vec::new();
+    let mut last = Export {
+        count: 0,
+        checksum: String::new(),
+        jsonl: String::new(),
+    };
+    let mut saw_doc = false;
+    for line in BufReader::new(file).lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if !batch.is_empty() && batch.len() + line.len() + 1 > INGEST_BATCH_BYTES {
+            last = ingest_one_batch(cluster, machine, &batch, run_id).await?;
+            batch.clear();
+        }
+        batch.extend_from_slice(line.as_bytes());
+        batch.push(b'\n');
+        saw_doc = true;
+    }
+    if !saw_doc {
+        bail!("ingest body contained no JSONL documents");
+    }
+    if !batch.is_empty() {
+        last = ingest_one_batch(cluster, machine, &batch, run_id).await?;
+    }
+    Ok(last)
+}
+
 pub async fn ingest_bytes(
     cluster: &dyn ClusterApi,
     machine: &str,
@@ -48,7 +124,28 @@ pub async fn ingest_bytes(
     health_timeout_secs: u64,
 ) -> Result<Export> {
     guest::wait_health(cluster, machine, run_id, health_timeout_secs).await?;
-    let path = format!("/tmp/memshard-ingest-{}.jsonl", std::process::id());
+    let chunks = chunk_jsonl(jsonl, INGEST_BATCH_BYTES);
+    if chunks.is_empty() {
+        bail!("ingest body contained no JSONL documents");
+    }
+    let mut last = Export {
+        count: 0,
+        checksum: String::new(),
+        jsonl: String::new(),
+    };
+    for chunk in chunks {
+        last = ingest_one_batch(cluster, machine, &chunk, run_id).await?;
+    }
+    Ok(last)
+}
+
+async fn ingest_one_batch(
+    cluster: &dyn ClusterApi,
+    machine: &str,
+    jsonl: &[u8],
+    run_id: &str,
+) -> Result<Export> {
+    let path = ingest_temp_path();
     cluster
         .write_file(machine, &path, jsonl, 0o600, run_id)
         .await?;
@@ -196,5 +293,32 @@ mod tests {
         assert!(n > 0);
         assert!(jsonl.contains("secrett0"));
         assert!(!jsonl.contains("secrett1"));
+    }
+
+    #[test]
+    fn ingest_chunks_stay_within_batch_limit() {
+        let (jsonl, _) = synthetic_private_jsonl("t0", "secrett0", 10 * 1024 * 1024);
+        let chunks = chunk_jsonl(jsonl.as_bytes(), INGEST_BATCH_BYTES);
+        assert!(chunks.len() > 1);
+        for chunk in &chunks {
+            assert!(chunk.len() <= INGEST_BATCH_BYTES + 512);
+        }
+        let joined: Vec<u8> = chunks.into_iter().flatten().collect();
+        assert_eq!(joined, jsonl.as_bytes());
+    }
+
+    #[test]
+    fn ingest_temp_path_includes_pid_seq_and_nonce() {
+        let a = ingest_temp_path();
+        let b = ingest_temp_path();
+        assert_ne!(a, b);
+        assert!(a.starts_with("/tmp/memshard-ingest-"));
+        assert!(a.ends_with(".jsonl"));
+        let parts: Vec<_> = a
+            .trim_start_matches("/tmp/memshard-ingest-")
+            .trim_end_matches(".jsonl")
+            .split('-')
+            .collect();
+        assert!(parts.len() >= 3);
     }
 }

@@ -1,5 +1,6 @@
 //! Per-tenant private overlay. The shared base index stays read-only.
 //! Private docs live in a small RAM index and an append-only JSONL file.
+//! The Tantivy writer is created for one batch, committed, and dropped.
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -18,6 +19,9 @@ use crate::index::schema;
 use crate::sha256;
 
 pub const DEFAULT_JSONL: &str = "/var/lib/memshard/private.jsonl";
+/// Tantivy's minimum writer budget. One thread only.
+pub const WRITER_BUDGET_BYTES: usize = 15_000_000;
+pub const INGEST_BATCH_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Hit {
@@ -46,8 +50,7 @@ pub struct Overlay {
     jsonl: PathBuf,
     index: Index,
     reader: IndexReader,
-    writer: Mutex<IndexWriter>,
-    lines: Mutex<Vec<String>>,
+    write_lock: Mutex<()>,
 }
 
 impl Overlay {
@@ -62,7 +65,6 @@ impl Overlay {
         let schema = schema();
         let index = Index::open_or_create(RamDirectory::create(), schema.clone())
             .context("create private RAM index")?;
-        let writer: IndexWriter = index.writer(15_000_000).context("private writer")?;
         let reader = index
             .reader_builder()
             .reload_policy(ReloadPolicy::Manual)
@@ -72,8 +74,7 @@ impl Overlay {
             jsonl: jsonl.to_path_buf(),
             index,
             reader,
-            writer: Mutex::new(writer),
-            lines: Mutex::new(Vec::new()),
+            write_lock: Mutex::new(()),
         };
         overlay.replay_jsonl()?;
         Ok(overlay)
@@ -82,56 +83,77 @@ impl Overlay {
     fn replay_jsonl(&self) -> Result<()> {
         let file =
             File::open(&self.jsonl).with_context(|| format!("open {}", self.jsonl.display()))?;
-        let mut lines = Vec::new();
-        for line in BufReader::new(file).lines() {
+        self.index_reader(BufReader::new(file), false)?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn ingest_jsonl(&self, body: &str) -> Result<Export> {
+        self.ingest_reader(BufReader::new(body.as_bytes()))
+    }
+
+    pub fn ingest_reader<R: BufRead>(&self, reader: R) -> Result<Export> {
+        let _guard = self.write_lock.lock().expect("private write");
+        let added = self.index_reader(reader, true)?;
+        if added == 0 {
+            bail!("ingest body contained no JSONL documents");
+        }
+        drop(_guard);
+        Ok(self.export())
+    }
+
+    fn index_reader<R: BufRead>(&self, reader: R, append: bool) -> Result<u64> {
+        let mut batch = Vec::new();
+        let mut batch_bytes = 0_usize;
+        let mut added = 0_u64;
+        let mut out = if append {
+            Some(
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.jsonl)
+                    .with_context(|| format!("append {}", self.jsonl.display()))?,
+            )
+        } else {
+            None
+        };
+        for line in reader.lines() {
             let line = line?;
             if line.trim().is_empty() {
                 continue;
             }
-            lines.push(line);
-        }
-        if !lines.is_empty() {
-            self.index_lines(&lines)?;
-        }
-        *self.lines.lock().expect("private lines") = lines;
-        Ok(())
-    }
-
-    pub fn ingest_jsonl(&self, body: &str) -> Result<Export> {
-        let mut incoming = Vec::new();
-        for line in body.lines() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let _: Record = serde_json::from_str(line).context("parse private JSONL line")?;
-            incoming.push(line.to_owned());
-        }
-        if incoming.is_empty() {
-            bail!("ingest body contained no JSONL documents");
-        }
-        {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.jsonl)
-                .with_context(|| format!("append {}", self.jsonl.display()))?;
-            for line in &incoming {
+            let _: Record = serde_json::from_str(&line).context("parse private JSONL line")?;
+            if let Some(file) = out.as_mut() {
                 writeln!(file, "{line}")?;
             }
+            batch_bytes = batch_bytes.saturating_add(line.len() + 1);
+            batch.push(line);
+            added += 1;
+            if batch_bytes >= INGEST_BATCH_BYTES {
+                self.commit_batch(&batch)?;
+                batch.clear();
+                batch_bytes = 0;
+            }
+        }
+        if let Some(file) = out.as_mut() {
             file.sync_all()?;
         }
-        self.index_lines(&incoming)?;
-        self.lines.lock().expect("private lines").extend(incoming);
-        Ok(self.export())
+        if !batch.is_empty() {
+            self.commit_batch(&batch)?;
+        }
+        Ok(added)
     }
 
-    fn index_lines(&self, lines: &[String]) -> Result<()> {
+    fn commit_batch(&self, lines: &[String]) -> Result<()> {
         let schema = self.index.schema();
         let id = schema.get_field("id").unwrap();
         let tenant = schema.get_field("tenant").unwrap();
         let title = schema.get_field("title").unwrap();
         let body = schema.get_field("body").unwrap();
-        let mut writer = self.writer.lock().expect("private writer");
+        let mut writer: IndexWriter = self
+            .index
+            .writer_with_num_threads(1, WRITER_BUDGET_BYTES)
+            .context("private writer")?;
         for line in lines {
             let record: Record = serde_json::from_str(line).context("parse private JSONL line")?;
             writer.add_document(doc!(
@@ -142,8 +164,11 @@ impl Overlay {
             ))?;
         }
         writer.commit().context("commit private index")?;
-        drop(writer);
+        writer
+            .wait_merging_threads()
+            .context("drop private writer")?;
         self.reader.reload().context("reload private reader")?;
+        release_heap();
         Ok(())
     }
 
@@ -152,16 +177,10 @@ impl Overlay {
     }
 
     pub fn export(&self) -> Export {
-        let lines = self.lines.lock().expect("private lines");
-        let jsonl = if lines.is_empty() {
-            String::new()
-        } else {
-            let mut out = lines.join("\n");
-            out.push('\n');
-            out
-        };
+        let jsonl = std::fs::read_to_string(&self.jsonl).unwrap_or_default();
+        let count = jsonl.lines().filter(|line| !line.trim().is_empty()).count() as u64;
         Export {
-            count: lines.len() as u64,
+            count,
             checksum: checksum_jsonl(&jsonl),
             jsonl,
         }
@@ -229,6 +248,42 @@ pub fn query_json(hits: &[Hit]) -> String {
 
 pub fn checksum_jsonl(jsonl: &str) -> String {
     sha256::hex_digest(jsonl.as_bytes())
+}
+
+/// Ask glibc to return free heap pages. No-op on other libcs.
+pub fn release_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        unsafe {
+            malloc_trim(0);
+        }
+    }
+}
+
+/// Split JSONL into batches of at most `max_bytes`, keeping whole lines.
+#[cfg(test)]
+pub fn chunk_jsonl(jsonl: &str, max_bytes: usize) -> Vec<String> {
+    let max_bytes = max_bytes.max(1);
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    for line in jsonl.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let extra = line.len() + 1;
+        if !current.is_empty() && current.len() + extra > max_bytes {
+            chunks.push(std::mem::take(&mut current));
+        }
+        current.push_str(line);
+        current.push('\n');
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
 }
 
 #[cfg(test)]
@@ -347,5 +402,44 @@ mod tests {
         assert!(merged.iter().any(|h| h.source == "private"));
         let miss = overlay.search("zzprivateuniquetoken-other", 5).unwrap();
         assert!(miss.is_empty());
+    }
+
+    #[test]
+    fn chunk_jsonl_keeps_lines_and_respects_limit() {
+        let mut jsonl = String::new();
+        for i in 0..200 {
+            jsonl.push_str(&format!(
+                "{{\"id\":{i},\"tenant\":0,\"title\":\"t{i}\",\"body\":\"{}\"}}\n",
+                "x".repeat(80)
+            ));
+        }
+        let chunks = chunk_jsonl(&jsonl, 2048);
+        assert!(chunks.len() > 1);
+        for chunk in &chunks {
+            assert!(chunk.len() <= 2048 + 200);
+            assert!(chunk.ends_with('\n'));
+        }
+        assert_eq!(chunks.concat(), jsonl);
+    }
+
+    #[test]
+    fn ingest_reader_commits_batches_over_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private.jsonl");
+        let overlay = Overlay::open(&path).unwrap();
+        let mut jsonl = String::new();
+        let mut n = 0_u64;
+        while jsonl.len() < INGEST_BATCH_BYTES + 2048 {
+            jsonl.push_str(&format!(
+                "{{\"id\":{n},\"tenant\":0,\"title\":\"t{n}\",\"body\":\"batch-body-{n}-{}\"}}\n",
+                "y".repeat(120)
+            ));
+            n += 1;
+        }
+        let export = overlay.ingest_jsonl(&jsonl).unwrap();
+        assert_eq!(export.count, n);
+        assert!(overlay.search("batch-body-0", 5).unwrap().len() == 1);
+        let last = format!("batch-body-{}", n - 1);
+        assert_eq!(overlay.search(&last, 5).unwrap().len(), 1);
     }
 }

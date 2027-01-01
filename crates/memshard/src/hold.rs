@@ -1,8 +1,9 @@
-//! Cross-process hold queue for refresh rebase. The router enqueues ingest
-//! bodies; refresh replays them onto the new fork after the route switches.
+//! Cross-process hold queue for refresh rebase. Each write is its own file so
+//! enqueue and completion cannot clobber each other. `wait_done` removes the
+//! files after it reads `done=true`.
 
-use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -10,11 +11,6 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 pub const HOLD_SECS: u64 = 30;
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct HoldState {
-    tenants: BTreeMap<String, bool>,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HeldWrite {
@@ -26,31 +22,114 @@ pub struct HeldWrite {
     pub error: Option<String>,
 }
 
-pub fn hold_path(state_dir: &Path) -> PathBuf {
-    state_dir.join("rebase-hold.json")
+pub struct HoldGuard {
+    state_dir: PathBuf,
+    tenant: String,
+    active: bool,
 }
 
-pub fn queue_path(state_dir: &Path, tenant: &str) -> PathBuf {
-    state_dir.join(format!("held-{tenant}.json"))
+impl HoldGuard {
+    pub fn acquire(state_dir: &Path, tenant: &str) -> Result<Self> {
+        set_hold(state_dir, tenant, true)?;
+        Ok(Self {
+            state_dir: state_dir.to_path_buf(),
+            tenant: tenant.to_owned(),
+            active: true,
+        })
+    }
+
+    pub fn release(&mut self) -> Result<()> {
+        if self.active {
+            set_hold(&self.state_dir, &self.tenant, false)?;
+            self.active = false;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for HoldGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = set_hold(&self.state_dir, &self.tenant, false);
+        }
+    }
+}
+
+pub fn queue_dir(state_dir: &Path, tenant: &str) -> PathBuf {
+    state_dir.join("held").join(tenant)
+}
+
+fn hold_flag_path(state_dir: &Path, tenant: &str) -> PathBuf {
+    queue_dir(state_dir, tenant).join("HOLD")
+}
+
+fn lock_path(state_dir: &Path, tenant: &str) -> PathBuf {
+    queue_dir(state_dir, tenant).join(".lock")
+}
+
+fn write_path(state_dir: &Path, tenant: &str, id: &str) -> PathBuf {
+    queue_dir(state_dir, tenant).join(format!("{id}.json"))
+}
+
+struct DirLock {
+    file: File,
+}
+
+impl DirLock {
+    fn acquire(state_dir: &Path, tenant: &str) -> Result<Self> {
+        fs::create_dir_all(queue_dir(state_dir, tenant))?;
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_path(state_dir, tenant))?;
+        flock_exclusive(&file)?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for DirLock {
+    fn drop(&mut self) {
+        let _ = flock_unlock(&self.file);
+    }
+}
+
+fn flock_exclusive(file: &File) -> Result<()> {
+    const LOCK_EX: i32 = 2;
+    let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX) };
+    if rc != 0 {
+        anyhow::bail!("flock exclusive failed");
+    }
+    Ok(())
+}
+
+fn flock_unlock(file: &File) -> Result<()> {
+    const LOCK_UN: i32 = 8;
+    let rc = unsafe { flock(file.as_raw_fd(), LOCK_UN) };
+    if rc != 0 {
+        anyhow::bail!("flock unlock failed");
+    }
+    Ok(())
+}
+
+extern "C" {
+    fn flock(fd: i32, operation: i32) -> i32;
 }
 
 pub fn set_hold(state_dir: &Path, tenant: &str, held: bool) -> Result<()> {
     fs::create_dir_all(state_dir)?;
-    let mut state = load_hold(state_dir);
+    let _lock = DirLock::acquire(state_dir, tenant)?;
+    let flag = hold_flag_path(state_dir, tenant);
     if held {
-        state.tenants.insert(tenant.to_owned(), true);
-    } else {
-        state.tenants.remove(tenant);
+        fs::write(&flag, b"1")?;
+    } else if flag.exists() {
+        fs::remove_file(&flag)?;
     }
-    write_json(&hold_path(state_dir), &state)
+    Ok(())
 }
 
 pub fn is_held(state_dir: &Path, tenant: &str) -> bool {
-    load_hold(state_dir)
-        .tenants
-        .get(tenant)
-        .copied()
-        .unwrap_or(false)
+    hold_flag_path(state_dir, tenant).exists()
 }
 
 pub fn enqueue(state_dir: &Path, tenant: &str, body: &str) -> Result<String> {
@@ -62,39 +141,63 @@ pub fn enqueue(state_dir: &Path, tenant: &str, body: &str) -> Result<String> {
             .unwrap_or_default()
             .as_nanos()
     );
-    let mut writes = load_queue(state_dir, tenant);
-    writes.push(HeldWrite {
-        id: id.clone(),
-        body: body.to_owned(),
-        done: false,
-        error: None,
-    });
-    write_json(&queue_path(state_dir, tenant), &writes)?;
+    let _lock = DirLock::acquire(state_dir, tenant)?;
+    write_json(
+        &write_path(state_dir, tenant, &id),
+        &HeldWrite {
+            id: id.clone(),
+            body: body.to_owned(),
+            done: false,
+            error: None,
+        },
+    )?;
     Ok(id)
 }
 
 pub fn pending(state_dir: &Path, tenant: &str) -> Vec<HeldWrite> {
-    load_queue(state_dir, tenant)
-        .into_iter()
-        .filter(|w| !w.done)
-        .collect()
+    let mut writes = Vec::new();
+    let Ok(entries) = fs::read_dir(queue_dir(state_dir, tenant)) else {
+        return writes;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if let Ok(bytes) = fs::read(&path) {
+            if let Ok(write) = serde_json::from_slice::<HeldWrite>(&bytes) {
+                if !write.done {
+                    writes.push(write);
+                }
+            }
+        }
+    }
+    writes.sort_by(|a, b| a.id.cmp(&b.id));
+    writes
 }
 
 pub fn mark_done(state_dir: &Path, tenant: &str, id: &str, error: Option<String>) -> Result<()> {
-    let mut writes = load_queue(state_dir, tenant);
-    for write in &mut writes {
-        if write.id == id {
-            write.done = true;
-            write.error = error.clone();
-        }
-    }
-    write_json(&queue_path(state_dir, tenant), &writes)
+    let _lock = DirLock::acquire(state_dir, tenant)?;
+    let path = write_path(state_dir, tenant, id);
+    let mut write: HeldWrite = serde_json::from_slice(&fs::read(&path)?)
+        .with_context(|| format!("read held write {id}"))?;
+    write.done = true;
+    write.error = error;
+    write_json(&path, &write)
 }
 
 pub fn write_status(state_dir: &Path, tenant: &str, id: &str) -> Option<HeldWrite> {
-    load_queue(state_dir, tenant)
-        .into_iter()
-        .find(|w| w.id == id)
+    fs::read(write_path(state_dir, tenant, id))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+pub fn remove_write(state_dir: &Path, tenant: &str, id: &str) -> Result<()> {
+    let path = write_path(state_dir, tenant, id);
+    if path.exists() {
+        fs::remove_file(path)?;
+    }
+    Ok(())
 }
 
 pub async fn wait_done(
@@ -107,6 +210,7 @@ pub async fn wait_done(
     loop {
         if let Some(write) = write_status(state_dir, tenant, id) {
             if write.done {
+                let _ = remove_write(state_dir, tenant, id);
                 return Ok(write);
             }
         }
@@ -138,28 +242,6 @@ where
         }
     }
     Ok(n)
-}
-
-pub fn clear_queue(state_dir: &Path, tenant: &str) -> Result<()> {
-    let path = queue_path(state_dir, tenant);
-    if path.exists() {
-        fs::remove_file(path)?;
-    }
-    Ok(())
-}
-
-fn load_hold(state_dir: &Path) -> HoldState {
-    fs::read(hold_path(state_dir))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
-}
-
-fn load_queue(state_dir: &Path, tenant: &str) -> Vec<HeldWrite> {
-    fs::read(queue_path(state_dir, tenant))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
 }
 
 fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
@@ -209,5 +291,57 @@ mod tests {
         enqueue(dir.path(), "acme", "one").unwrap();
         let err = replay_pending(dir.path(), "acme", |_| anyhow::bail!("boom")).unwrap_err();
         assert!(err.to_string().contains("boom"));
+    }
+
+    #[tokio::test]
+    async fn wait_done_sees_done_after_replay_and_removes_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = enqueue(dir.path(), "acme", "payload").unwrap();
+        replay_pending(dir.path(), "acme", |_| Ok(())).unwrap();
+        let done = wait_done(dir.path(), "acme", &id, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(done.done);
+        assert!(done.error.is_none());
+        assert!(write_status(dir.path(), "acme", &id).is_none());
+    }
+
+    #[test]
+    fn hold_guard_clears_flag_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let _guard = HoldGuard::acquire(dir.path(), "acme").unwrap();
+            assert!(is_held(dir.path(), "acme"));
+        }
+        assert!(!is_held(dir.path(), "acme"));
+    }
+
+    #[test]
+    fn concurrent_enqueues_do_not_lose_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let mut joins = Vec::new();
+        for i in 0..8 {
+            let path = path.clone();
+            joins.push(std::thread::spawn(move || {
+                enqueue(&path, "acme", &format!("body-{i}")).unwrap();
+            }));
+        }
+        for join in joins {
+            join.join().unwrap();
+        }
+        assert_eq!(pending(dir.path(), "acme").len(), 8);
+    }
+
+    #[test]
+    fn hold_flag_is_per_tenant() {
+        let dir = tempfile::tempdir().unwrap();
+        set_hold(dir.path(), "acme", true).unwrap();
+        assert!(is_held(dir.path(), "acme"));
+        assert!(!is_held(dir.path(), "beta"));
+        set_hold(dir.path(), "beta", true).unwrap();
+        set_hold(dir.path(), "acme", false).unwrap();
+        assert!(!is_held(dir.path(), "acme"));
+        assert!(is_held(dir.path(), "beta"));
     }
 }

@@ -56,6 +56,30 @@ pub async fn settle_used(cluster: &dyn ClusterApi) -> Result<(u64, bool)> {
     }
 }
 
+/// Short settle for private-RAM reporting. Does not use the kill-test 25 s window.
+pub async fn short_settle(cluster: &dyn ClusterApi) -> Result<(u64, bool)> {
+    let mut last = None;
+    let mut unchanged_since = Instant::now();
+    let started = Instant::now();
+    loop {
+        let nodes = cluster.nodes().await?;
+        let used = sample_used(&nodes).unwrap_or(0);
+        println!("private settle: memory_in_use {used}");
+        if last != Some(used) {
+            unchanged_since = Instant::now();
+            last = Some(used);
+        }
+        if unchanged_since.elapsed() >= Duration::from_secs(6) {
+            return Ok((used, true));
+        }
+        if started.elapsed() >= Duration::from_secs(20) {
+            println!("private settle timed out; reporting the last sample");
+            return Ok((used, false));
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
 pub async fn require_capacity(cluster: &dyn ClusterApi, memory_gib: u64, what: &str) -> Result<()> {
     let nodes = cluster.nodes().await?;
     let free = config::worker_free_bytes(&nodes)?;

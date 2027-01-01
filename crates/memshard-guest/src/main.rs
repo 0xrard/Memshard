@@ -121,6 +121,13 @@ enum Command {
         #[arg(long, default_value = "18080")]
         port: u16,
     },
+    /// Touch `--bytes` of anonymous memory, print smaps, then hold.
+    TouchMem {
+        #[arg(long, default_value_t = 64 * 1024 * 1024)]
+        bytes: u64,
+        #[arg(long, default_value_t = 8000)]
+        hold_ms: u64,
+    },
 }
 
 fn main() -> Result<()> {
@@ -144,15 +151,17 @@ fn main() -> Result<()> {
             private_jsonl,
         } => serve::serve_with_private(&dir, &listen, ram, &private_jsonl),
         Command::Ingest { addr, file } => {
-            let body = std::fs::read_to_string(&file)
-                .with_context(|| format!("read {}", file.display()))?;
-            let (code, out) = serve::ingest_once(&addr, &body)?;
+            let (code, out) = serve::ingest_file(&addr, &file)?;
             println!("{out}");
             if code == 200 {
                 Ok(())
             } else {
                 anyhow::bail!("ingest returned HTTP {code}");
             }
+        }
+        Command::TouchMem { bytes, hold_ms } => {
+            touch_mem(bytes, hold_ms)?;
+            Ok(())
         }
         Command::Export { addr } => {
             let (code, out) = serve::export_once(&addr)?;
@@ -225,4 +234,31 @@ fn main() -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn touch_mem(bytes: u64, hold_ms: u64) -> Result<()> {
+    let len = bytes as usize;
+    let mut buf = vec![0_u8; len];
+    let page = 4096;
+    let mut i = 0;
+    while i < buf.len() {
+        buf[i] = 1;
+        i += page;
+    }
+    if let Some(last) = buf.last_mut() {
+        *last = 1;
+    }
+    let rollup = smaps::read(None)?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "bytes": bytes,
+            "rss_kb": rollup.rss_kb,
+            "private_dirty_kb": rollup.private_dirty_kb,
+        })
+    );
+    std::thread::sleep(std::time::Duration::from_millis(hold_ms));
+    drop(buf);
+    private::release_heap();
+    Ok(())
 }

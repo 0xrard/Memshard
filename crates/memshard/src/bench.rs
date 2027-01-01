@@ -268,6 +268,46 @@ async fn private_phase(
     use crate::token;
 
     let bytes = private_docs_mib.saturating_mul(1024 * 1024);
+    let names: Vec<String> = state.tenants.keys().cloned().collect();
+    let probe = state.tenants.get(&names[0]).unwrap().clone();
+    let host_before_touch = measure::sum_used(&cluster.nodes().await?);
+    let touch_bytes = 64 * 1024 * 1024;
+    let touch_cluster = cluster.clone();
+    let touch_machine = probe.machine_id.clone();
+    let touch_run = state.run_id.clone();
+    let touch_task = tokio::spawn(async move {
+        touch_cluster
+            .exec(
+                &touch_machine,
+                &[
+                    memshard_killtest::config::GUEST_BIN_IN_GUEST,
+                    "touch-mem",
+                    "--bytes",
+                    &touch_bytes.to_string(),
+                    "--hold-ms",
+                    "8000",
+                ],
+                false,
+                20,
+                &touch_run,
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let host_during_touch = measure::sum_used(&cluster.nodes().await?);
+    let (touch_code, touch_out) = touch_task.await.context("touch-mem task")??;
+    if touch_code != 0 {
+        bail!("touch-mem failed: {touch_out}");
+    }
+    #[derive(serde::Deserialize)]
+    struct Touch {
+        private_dirty_kb: u64,
+        rss_kb: u64,
+    }
+    let touch: Touch = serde_json::from_str(touch_out.lines().next().unwrap_or(touch_out.trim()))
+        .context("parse touch-mem")?;
+    let host_touch_delta = host_during_touch.saturating_sub(host_before_touch);
+
     let before_host = measure::sum_used(&cluster.nodes().await?);
     let mut tokens = std::collections::BTreeMap::new();
     let started = Instant::now();
@@ -292,10 +332,17 @@ async fn private_phase(
     state.save(&cli.state_dir)?;
     let ingest_ms = started.elapsed().as_millis().max(1) as u64;
     let ingest_bps = ingested_bytes.saturating_mul(1000) / ingest_ms;
-    let after_host = measure::sum_used(&cluster.nodes().await?);
+    let (after_host, settled) = measure::short_settle(cluster.as_ref()).await?;
     let host_growth = after_host.saturating_sub(before_host);
+    let tenants_n = state.tenants.len().max(1) as u64;
+    let per_tenant_private = ingested_bytes / tenants_n;
+    let per_tenant_host = host_growth / tenants_n;
+    let overhead_ratio = if ingested_bytes == 0 {
+        0.0
+    } else {
+        host_growth as f64 / ingested_bytes as f64
+    };
 
-    let names: Vec<String> = state.tenants.keys().cloned().collect();
     let a = names[0].clone();
     let b = names[1].clone();
     let secret_a = tokens.get(&a).unwrap().1.clone();
@@ -309,26 +356,6 @@ async fn private_phase(
     )
     .await?;
     let isolated = b_hits.contains("\"hits\":0");
-
-    let probe = state.tenants.get(&a).unwrap().clone();
-    let dirty_before =
-        guest::private_dirty_kb(cluster.as_ref(), &probe.machine_id, &state.run_id).await?;
-    let host_before_one = measure::sum_used(&cluster.nodes().await?);
-    let known = 256 * 1024;
-    let (extra, _) = overlay::synthetic_private_jsonl(&a, "privsecretprobe", known);
-    overlay::ingest_bytes(
-        cluster.as_ref(),
-        &probe.machine_id,
-        extra.as_bytes(),
-        &state.run_id,
-        cli.warm_health_secs,
-    )
-    .await?;
-    let dirty_after =
-        guest::private_dirty_kb(cluster.as_ref(), &probe.machine_id, &state.run_id).await?;
-    let host_after_one = measure::sum_used(&cluster.nodes().await?);
-    let guest_delta_kb = dirty_after.saturating_sub(dirty_before);
-    let host_rise = host_after_one.saturating_sub(host_before_one);
 
     let listen = "127.0.0.1:18082";
     let mut child = spawn_auth_router(cli, listen)?;
@@ -356,16 +383,28 @@ async fn private_phase(
         None,
         None,
     )?;
+    let (tenants_no_auth, _) = http::request(listen, "GET", "/tenants", None, None)?;
+    let (health_no_auth, _) = http::request(listen, "GET", &format!("/t/{a}/health"), None, None)?;
     let _ = child.kill();
     let _ = child.wait();
-    let token_ok = ok_a == 200 && cross == 403 && missing == 401;
+    let token_ok = ok_a == 200
+        && cross == 403
+        && missing == 401
+        && tenants_no_auth == 401
+        && health_no_auth == 401;
 
     println!("MemShard private docs bench");
     println!("  private_docs_mib:        {private_docs_mib}");
     println!("  ingest bytes:            {ingested_bytes}");
     println!("  ingest throughput:       {ingest_bps} bytes/s");
+    println!("  host memory_in_use before private ingest: {before_host} bytes");
+    println!("  host memory_in_use after settle:          {after_host} bytes");
+    println!("  settle unchanged:        {settled}");
     println!("  host memory_in_use rise: {host_growth} bytes");
     println!("  private data size:       {ingested_bytes} bytes");
+    println!("  private bytes / tenant:  {per_tenant_private}");
+    println!("  host delta / tenant:     {per_tenant_host} bytes");
+    println!("  host delta / private bytes: {overhead_ratio:.3}");
     println!(
         "  isolation secret:        {}",
         if isolated { "PASS" } else { "FAIL" }
@@ -374,9 +413,10 @@ async fn private_phase(
         "  token isolation:         {}",
         if token_ok { "PASS" } else { "FAIL" }
     );
-    println!("  host-vs-guest known write: {known} bytes");
-    println!("  guest private-dirty delta: {guest_delta_kb} KiB");
-    println!("  host memory_in_use rise:   {host_rise} bytes");
+    println!("  host-vs-guest touch:     {touch_bytes} bytes");
+    println!("  guest helper rss:        {} KiB", touch.rss_kb);
+    println!("  guest helper dirty:      {} KiB", touch.private_dirty_kb);
+    println!("  host memory_in_use rise: {host_touch_delta} bytes");
     if !isolated || !token_ok {
         bail!("private bench isolation failed");
     }

@@ -22,7 +22,7 @@ use crate::overlay;
 use crate::state::{validate_tenant_name, GenerationState};
 use crate::token::{self, AuthError};
 
-const MAX_BODY: usize = 32 * 1024 * 1024;
+const MAX_BODY: usize = 8 * 1024 * 1024;
 
 struct Shared {
     last_query: Mutex<BTreeMap<String, u64>>,
@@ -287,7 +287,23 @@ async fn route_inner(
     }
     // Always reload so a refresh that rewrote state.json is visible immediately.
     let mut state = GenerationState::load(state_dir)?;
+    let presented = req
+        .authorization
+        .as_deref()
+        .and_then(token::bearer_from_header);
     if req.path.starts_with("/tenants") {
+        if !shared.no_auth {
+            let any_ok = state
+                .tenants
+                .values()
+                .any(|tenant| token::verify(presented.unwrap_or(""), &tenant.token_hash));
+            if presented.is_none() {
+                return Err(AuthFail(AuthError::Missing).into());
+            }
+            if !any_ok {
+                return Err(AuthFail(AuthError::Forbidden).into());
+            }
+        }
         let names: Vec<_> = state.tenants.keys().cloned().collect();
         return Ok(serde_json::to_string(&names)?);
     }
@@ -297,21 +313,55 @@ async fn route_inner(
     let (tenant, query) = rest.split_once('/').unwrap_or((rest, ""));
     let tenant = validate_tenant_name(tenant)?;
     if !state.tenants.contains_key(&tenant) {
-        bail!("unknown tenant {tenant}");
+        if shared.no_auth {
+            bail!("unknown tenant {tenant}");
+        }
+        return Err(AuthFail(AuthError::Missing).into());
     }
     let stored_hash = state
         .tenants
         .get(&tenant)
         .map(|t| t.token_hash.clone())
         .unwrap_or_default();
-    let presented = req
-        .authorization
-        .as_deref()
-        .and_then(token::bearer_from_header);
-    if query.starts_with("query") || query.starts_with("docs") {
+    if query.starts_with("query") || query.starts_with("docs") || query.starts_with("health") {
         if let Err(err) = token::authorize(presented, &stored_hash, shared.no_auth) {
             return Err(AuthFail(err).into());
         }
+    }
+    if query.starts_with("docs") && hold::is_held(state_dir, &tenant) {
+        if req.method != "POST" {
+            bail!("not found");
+        }
+        let id = hold::enqueue(state_dir, &tenant, &req.body)?;
+        let done = hold::wait_done(
+            state_dir,
+            &tenant,
+            id.as_str(),
+            Duration::from_secs(hold::HOLD_SECS),
+        )
+        .await?;
+        if let Some(err) = done.error {
+            bail!("held ingest failed: {err}");
+        }
+        return Ok("{\"ok\":true,\"held\":true}".into());
+    }
+    if query.starts_with("health") {
+        let record = state
+            .tenants
+            .get(&tenant)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("unknown tenant {tenant}"))?;
+        if record.hibernated {
+            return Ok("{\"ok\":true,\"hibernated\":true}".into());
+        }
+        guest::wait_health(
+            cluster,
+            &record.machine_id,
+            &state.run_id,
+            shared.warm_health_secs,
+        )
+        .await?;
+        return Ok("{\"ok\":true}".into());
     }
     ensure_awake(cluster, &mut state, &tenant).await?;
     if state
@@ -339,8 +389,6 @@ async fn route_inner(
         state: &state,
         record: &record,
         warm_health_secs: shared.warm_health_secs,
-        state_dir,
-        tenant: &tenant,
     })
     .await;
     let _ = bump_inflight(state_dir, shared, &record.machine_id, -1).await;
@@ -362,8 +410,6 @@ struct TenantCall<'a> {
     state: &'a GenerationState,
     record: &'a crate::state::TenantRecord,
     warm_health_secs: u64,
-    state_dir: &'a std::path::Path,
-    tenant: &'a str,
 }
 
 async fn serve_tenant_request(call: TenantCall<'_>) -> Result<String> {
@@ -373,8 +419,6 @@ async fn serve_tenant_request(call: TenantCall<'_>) -> Result<String> {
     let state = call.state;
     let record = call.record;
     let warm_health_secs = call.warm_health_secs;
-    let state_dir = call.state_dir;
-    let tenant = call.tenant;
     if query.starts_with("health") {
         guest::wait_health(cluster, &record.machine_id, &state.run_id, warm_health_secs).await?;
         return Ok("{\"ok\":true}".into());
@@ -397,20 +441,6 @@ async fn serve_tenant_request(call: TenantCall<'_>) -> Result<String> {
     if query.starts_with("docs") {
         if req.method != "POST" {
             bail!("not found");
-        }
-        if hold::is_held(state_dir, tenant) {
-            let id = hold::enqueue(state_dir, tenant, &req.body)?;
-            let done = hold::wait_done(
-                state_dir,
-                tenant,
-                id.as_str(),
-                Duration::from_secs(hold::HOLD_SECS),
-            )
-            .await?;
-            if let Some(err) = done.error {
-                bail!("held ingest failed: {err}");
-            }
-            return Ok("{\"ok\":true,\"held\":true}".into());
         }
         let export = overlay::ingest_bytes(
             cluster,
@@ -459,6 +489,16 @@ fn percent_decode(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+pub fn route_requires_auth(path: &str) -> bool {
+    if path.starts_with("/health") && !path.starts_with("/t/") {
+        return false;
+    }
+    path.starts_with("/tenants")
+        || path.contains("/query")
+        || path.contains("/docs")
+        || path.contains("/health")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,5 +517,30 @@ mod tests {
         assert!(machine_disappeared("missing machine m-old"));
         assert!(machine_disappeared("No such machine"));
         assert!(!machine_disappeared("query failed: timeout"));
+    }
+
+    #[test]
+    fn auth_covers_query_docs_health_and_tenants() {
+        assert!(route_requires_auth("/tenants"));
+        assert!(route_requires_auth("/t/acme/query?q=alpha"));
+        assert!(route_requires_auth("/t/acme/docs"));
+        assert!(route_requires_auth("/t/acme/health"));
+        assert!(!route_requires_auth("/health"));
+    }
+
+    #[test]
+    fn hold_is_checked_before_inflight_and_health_does_not_wake() {
+        let src = include_str!("router.rs");
+        let held = src.find("hold::is_held").unwrap();
+        let bump = src
+            .find("bump_inflight(state_dir, shared, &record.machine_id, 1)")
+            .unwrap();
+        assert!(held < bump);
+        let health = src.find("if query.starts_with(\"health\")").unwrap();
+        let wake = src
+            .find("ensure_awake(cluster, &mut state, &tenant)")
+            .unwrap();
+        assert!(health < wake);
+        assert!(src.contains(r#"hibernated\":true"#));
     }
 }

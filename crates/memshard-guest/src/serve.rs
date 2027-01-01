@@ -12,7 +12,7 @@ use tantivy::Index;
 use crate::index;
 use crate::private::{self, Overlay};
 
-const MAX_BODY: usize = 32 * 1024 * 1024;
+const MAX_BODY: usize = 8 * 1024 * 1024;
 
 pub fn serve_with_private(dir: &Path, listen: &str, ram: bool, jsonl: &Path) -> Result<()> {
     let index = if ram {
@@ -74,15 +74,37 @@ fn handle(
         stream.write_all(response.as_bytes())?;
         return Ok(());
     }
-    let mut body_bytes = vec![0_u8; content_length];
-    if content_length > 0 {
-        reader.read_exact(&mut body_bytes)?;
-    }
     let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("GET");
-    let path = parts.next().unwrap_or("/");
-    let body_text = String::from_utf8_lossy(&body_bytes);
-    let (status, body) = route(method, path, &body_text, index_reader, index, overlay);
+    let method = parts.next().unwrap_or("GET").to_owned();
+    let path = parts.next().unwrap_or("/").to_owned();
+    let (status, body) = if method == "POST" && path.starts_with("/docs") {
+        let limited = reader.take(content_length as u64);
+        match overlay.ingest_reader(BufReader::new(limited)) {
+            Ok(export) => (
+                "200 OK",
+                serde_json::json!({"ok":true,"count":export.count,"checksum":export.checksum})
+                    .to_string(),
+            ),
+            Err(err) => ("400 Bad Request", format!("{{\"error\":\"{err}\"}}")),
+        }
+    } else {
+        let mut body_bytes = Vec::new();
+        if content_length > 0 {
+            let mut remaining = content_length;
+            let mut chunk = [0_u8; 64 * 1024];
+            while remaining > 0 {
+                let want = remaining.min(chunk.len());
+                let n = reader.read(&mut chunk[..want])?;
+                if n == 0 {
+                    break;
+                }
+                body_bytes.extend_from_slice(&chunk[..n]);
+                remaining -= n;
+            }
+        }
+        let body_text = String::from_utf8_lossy(&body_bytes);
+        route(&method, &path, &body_text, index_reader, index, overlay)
+    };
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -116,7 +138,7 @@ fn route(
         };
     }
     if method == "POST" && path.starts_with("/docs") {
-        return match overlay.ingest_jsonl(body) {
+        return match overlay.ingest_reader(std::io::BufReader::new(body.as_bytes())) {
             Ok(export) => (
                 "200 OK",
                 serde_json::json!({"ok":true,"count":export.count,"checksum":export.checksum})
@@ -272,8 +294,30 @@ fn parse_hits(body: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-pub fn ingest_once(addr: &str, jsonl: &str) -> Result<(u16, String)> {
-    http_post(addr, "/docs", jsonl)
+pub fn ingest_file(addr: &str, path: &Path) -> Result<(u16, String)> {
+    use std::io::{BufRead, BufReader};
+    let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut last = (200, "{\"ok\":true,\"count\":0,\"checksum\":\"\"}".into());
+    let mut batch = String::new();
+    for line in BufReader::new(file).lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if !batch.is_empty() && batch.len() + line.len() + 1 > private::INGEST_BATCH_BYTES {
+            last = http_post(addr, "/docs", &batch)?;
+            if last.0 != 200 {
+                return Ok(last);
+            }
+            batch.clear();
+        }
+        batch.push_str(&line);
+        batch.push('\n');
+    }
+    if !batch.is_empty() {
+        last = http_post(addr, "/docs", &batch)?;
+    }
+    Ok(last)
 }
 
 pub fn export_once(addr: &str) -> Result<(u16, String)> {
@@ -411,5 +455,24 @@ mod tests {
         assert_eq!(parse_hits("{\"hits\":3}"), Some(3));
         assert_eq!(parse_hits("{\"hits\":3,\"results\":[]}"), Some(3));
         assert_eq!(parse_hits("{\"error\":\"boom\"}"), None);
+    }
+
+    #[test]
+    fn ingest_batches_stay_under_the_body_cap() {
+        const { assert!(private::INGEST_BATCH_BYTES <= MAX_BODY) };
+        assert_eq!(MAX_BODY, 8 * 1024 * 1024);
+        let mut jsonl = String::new();
+        for i in 0..80_000 {
+            jsonl.push_str(&format!(
+                "{{\"id\":{i},\"tenant\":0,\"title\":\"t{i}\",\"body\":\"{}\"}}\n",
+                "z".repeat(80)
+            ));
+        }
+        assert!(jsonl.len() > 8 * 1024 * 1024);
+        let chunks = private::chunk_jsonl(&jsonl, private::INGEST_BATCH_BYTES);
+        assert!(chunks.len() > 1);
+        for chunk in chunks {
+            assert!(chunk.len() <= MAX_BODY);
+        }
     }
 }
