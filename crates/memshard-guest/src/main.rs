@@ -58,6 +58,15 @@ enum Command {
         #[arg(long, default_value = "127.0.0.1:18080")]
         addr: String,
     },
+    /// Run one read-only query against a local serve process.
+    Query {
+        #[arg(long, default_value = "127.0.0.1:18080")]
+        addr: String,
+        #[arg(long)]
+        q: String,
+        #[arg(long, default_value_t = 10)]
+        n: u32,
+    },
     /// Run a read-only query workload against a local server.
     Workload {
         #[arg(long, default_value = "127.0.0.1:18080")]
@@ -111,6 +120,15 @@ fn main() -> Result<()> {
             serve::check_health(&addr)?;
             println!("{{\"ok\":true}}");
             Ok(())
+        }
+        Command::Query { addr, q, n } => {
+            let (code, body) = serve::query_once(&addr, &q, n)?;
+            println!("{body}");
+            if code == 200 {
+                Ok(())
+            } else {
+                anyhow::bail!("query returned HTTP {code}");
+            }
         }
         Command::Workload {
             addr,

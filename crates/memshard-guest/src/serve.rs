@@ -166,6 +166,25 @@ pub fn run_workload_for(
     })
 }
 
+/// One read-only query against a local serve process. Used by `memshard query`.
+pub fn query_once(addr: &str, q: &str, n: u32) -> Result<(u16, String)> {
+    let path = format!("/query?q={}&n={n}", urlencoding_lite(q));
+    http_get(addr, &path)
+}
+
+fn urlencoding_lite(raw: &str) -> String {
+    let mut out = String::new();
+    for b in raw.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 fn parse_hits(body: &str) -> Option<u64> {
     body.split("\"hits\":")
         .nth(1)
