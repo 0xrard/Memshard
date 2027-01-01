@@ -24,6 +24,12 @@ pub struct DirtySample {
     pub post_start_vma_count: u64,
     #[serde(default)]
     pub post_query_vma_count: u64,
+    /// Private_Dirty after the first query, still before the concurrent load.
+    #[serde(default)]
+    pub after_first_query_private_dirty_kb: u64,
+    /// First-query dirtying: after first query minus the pre-query baseline.
+    #[serde(default)]
+    pub first_query_delta_private_dirty_kb: u64,
     /// Absolute Private_Dirty after the workload. Includes heap dirtied before the point.
     pub absolute_private_dirty_kb: u64,
     pub rss_kb: u64,
@@ -75,6 +81,66 @@ pub fn dirty_check(samples: &[DirtySample], loaded_rss_kb: u64, limit_fraction: 
     }
 }
 
+pub fn invalidate_check(mut check: Check, reason: &str) -> Check {
+    check.pass = false;
+    check.detail = format!("INVALID: {reason}; {}", check.detail);
+    check
+}
+
+pub fn workload_check(tenants: &[crate::report::TenantLatency]) -> Check {
+    if tenants.is_empty() {
+        return Check {
+            name: "query workload".into(),
+            pass: false,
+            detail: "no tenant workload reports".into(),
+        };
+    }
+    let mut failures = Vec::new();
+    let mut successes = 0_u64;
+    let mut errors = 0_u64;
+    for tenant in tenants {
+        successes = successes.saturating_add(tenant.successes);
+        errors = errors.saturating_add(tenant.errors);
+        let attempts = tenant.successes.saturating_add(tenant.errors);
+        if tenant.successes == 0 {
+            failures.push(format!("{} completed zero successful queries", tenant.fork));
+        } else if attempts > 0 {
+            let rate = tenant.errors as f64 / attempts as f64;
+            if rate > crate::config::MAX_WORKLOAD_ERROR_RATE {
+                failures.push(format!(
+                    "{} error rate {:.2}% ({}/{})",
+                    tenant.fork,
+                    rate * 100.0,
+                    tenant.errors,
+                    attempts
+                ));
+            }
+        }
+    }
+    let attempts = successes.saturating_add(errors);
+    if attempts > 0 {
+        let rate = errors as f64 / attempts as f64;
+        if rate > crate::config::MAX_WORKLOAD_ERROR_RATE {
+            failures.push(format!(
+                "overall error rate {:.2}% ({errors}/{attempts})",
+                rate * 100.0
+            ));
+        }
+    }
+    Check {
+        name: "query workload".into(),
+        pass: failures.is_empty(),
+        detail: if failures.is_empty() {
+            format!("successes={successes} errors={errors}")
+        } else {
+            format!(
+                "successes={successes} errors={errors}; {}",
+                failures.join("; ")
+            )
+        },
+    }
+}
+
 pub fn loaded_rss_check(dataset_bytes: u64, loaded_rss_kb: u64) -> Check {
     let loaded_bytes = loaded_rss_kb.saturating_mul(1024);
     if dataset_bytes < crate::config::LARGE_DATASET_BYTES {
@@ -96,12 +162,37 @@ pub fn loaded_rss_check(dataset_bytes: u64, loaded_rss_kb: u64) -> Check {
     }
 }
 
-pub fn ram_ratio_check(total_fork_ram_bytes: u64, one_loaded_vm_bytes: u64, limit: f64) -> Check {
+pub fn ram_ratio_check(
+    total_fork_ram_bytes: u64,
+    one_loaded_vm_bytes: u64,
+    limit: f64,
+    valid_samples: usize,
+    failed_samples: usize,
+) -> Check {
+    if valid_samples < crate::config::MIN_VALID_MEMORY_SAMPLES {
+        return Check {
+            name: "host RAM with active forks".into(),
+            pass: false,
+            detail: format!(
+                "INVALID: only {valid_samples} valid memory samples (need {}); failed samples={failed_samples}",
+                crate::config::MIN_VALID_MEMORY_SAMPLES
+            ),
+        };
+    }
+    if total_fork_ram_bytes == 0 {
+        return Check {
+            name: "host RAM with active forks".into(),
+            pass: false,
+            detail: format!(
+                "INVALID: host-memory delta is {total_fork_ram_bytes} bytes; valid samples={valid_samples} failed samples={failed_samples}"
+            ),
+        };
+    }
     if one_loaded_vm_bytes == 0 {
         return Check {
             name: "host RAM with active forks".into(),
             pass: false,
-            detail: "one-loaded-VM RAM is zero".into(),
+            detail: "INVALID: one-loaded-VM RAM is zero".into(),
         };
     }
     let ratio = total_fork_ram_bytes as f64 / one_loaded_vm_bytes as f64;
@@ -109,7 +200,7 @@ pub fn ram_ratio_check(total_fork_ram_bytes: u64, one_loaded_vm_bytes: u64, limi
         name: "host RAM with active forks".into(),
         pass: ratio <= limit,
         detail: format!(
-            "peak host RAM during concurrent load {total_fork_ram_bytes} B / one loaded VM {one_loaded_vm_bytes} B = {ratio:.3}x (limit {limit:.2}x)"
+            "peak host RAM during concurrent load {total_fork_ram_bytes} B / one loaded VM {one_loaded_vm_bytes} B = {ratio:.3}x (limit {limit:.2}x); valid samples={valid_samples} failed samples={failed_samples}"
         ),
     }
 }
@@ -213,15 +304,60 @@ mod tests {
 
     #[test]
     fn ram_ratio_passes_under_limit() {
-        let check = ram_ratio_check(7_000, 4_000, 2.0);
+        let check = ram_ratio_check(7_000, 4_000, 2.0, 12, 0);
         assert!(check.pass);
         assert!(check.detail.contains("1.750x"));
     }
 
     #[test]
     fn ram_ratio_fails_over_limit() {
-        let check = ram_ratio_check(9_000, 4_000, 2.0);
+        let check = ram_ratio_check(9_000, 4_000, 2.0, 12, 0);
         assert!(!check.pass);
+    }
+
+    #[test]
+    fn ram_ratio_invalid_when_delta_is_zero() {
+        let check = ram_ratio_check(0, 4_000, 2.0, 12, 1);
+        assert!(!check.pass);
+        assert!(check.detail.contains("INVALID"));
+    }
+
+    #[test]
+    fn ram_ratio_invalid_when_too_few_samples() {
+        let check = ram_ratio_check(7_000, 4_000, 2.0, 3, 8);
+        assert!(!check.pass);
+        assert!(check.detail.contains("INVALID"));
+    }
+
+    #[test]
+    fn workload_fails_on_zero_successes_or_high_error_rate() {
+        let none = crate::report::TenantLatency {
+            fork: "a".into(),
+            queries: 0,
+            successes: 0,
+            errors: 4,
+            p50_us: 0,
+            p99_us: 0,
+        };
+        assert!(!workload_check(&[none]).pass);
+        let noisy = crate::report::TenantLatency {
+            fork: "b".into(),
+            queries: 90,
+            successes: 90,
+            errors: 10,
+            p50_us: 1,
+            p99_us: 2,
+        };
+        assert!(!workload_check(&[noisy]).pass);
+        let ok = crate::report::TenantLatency {
+            fork: "c".into(),
+            queries: 100,
+            successes: 100,
+            errors: 0,
+            p50_us: 1,
+            p99_us: 2,
+        };
+        assert!(workload_check(&[ok]).pass);
     }
 
     #[test]
@@ -242,6 +378,8 @@ mod tests {
                 post_query_file_private_dirty_kb: 0,
                 post_start_vma_count: 4,
                 post_query_vma_count: 4,
+                after_first_query_private_dirty_kb: 82,
+                first_query_delta_private_dirty_kb: 2,
                 absolute_private_dirty_kb: 90,
                 rss_kb: 100,
             },
@@ -260,6 +398,8 @@ mod tests {
                 post_query_file_private_dirty_kb: 0,
                 post_start_vma_count: 4,
                 post_query_vma_count: 4,
+                after_first_query_private_dirty_kb: 82,
+                first_query_delta_private_dirty_kb: 2,
                 absolute_private_dirty_kb: 120,
                 rss_kb: 100,
             },
@@ -286,6 +426,8 @@ mod tests {
             post_query_file_private_dirty_kb: 0,
             post_start_vma_count: 8,
             post_query_vma_count: 8,
+            after_first_query_private_dirty_kb: 150_002,
+            first_query_delta_private_dirty_kb: 2,
             absolute_private_dirty_kb: 150_010,
             rss_kb: 160_200,
         }];

@@ -33,6 +33,26 @@ pub const MIN_LOADED_RSS_BYTES: u64 = 1024 * 1024 * 1024;
 /// virtax image disks start at the image size (often about 1 GiB). A 2–3 GiB
 /// dataset plus Tantivy segments needs a grown boot disk.
 pub const MIN_BOOT_DISK_GIB: u64 = 8;
+/// Expected loaded index RSS as a fraction of dataset bytes.
+pub const EXPECTED_INDEX_RSS_NUM: u64 = 85;
+pub const EXPECTED_INDEX_RSS_DEN: u64 = 100;
+/// OS plus serve-process headroom required on top of expected index RSS.
+pub const INDEX_MEMORY_HEADROOM_GIB: u64 = 1;
+/// Concurrent-load RAM gate needs at least this many valid worker samples.
+pub const MIN_VALID_MEMORY_SAMPLES: usize = 10;
+/// Workload error rate above this marks RAM and dirty gates INVALID.
+pub const MAX_WORKLOAD_ERROR_RATE: f64 = 0.01;
+
+/// Expected serve RSS for a dataset, using the audited 0.85x ratio.
+pub fn expected_index_rss_bytes(dataset_bytes: u64) -> u64 {
+    dataset_bytes.saturating_mul(EXPECTED_INDEX_RSS_NUM) / EXPECTED_INDEX_RSS_DEN
+}
+
+/// Bytes a machine must have for the loaded index plus OS headroom.
+pub fn required_guest_memory_bytes(dataset_bytes: u64) -> u64 {
+    expected_index_rss_bytes(dataset_bytes)
+        .saturating_add(INDEX_MEMORY_HEADROOM_GIB.saturating_mul(1024 * 1024 * 1024))
+}
 
 /// Boot disk size for the loader and the cold-load machine.
 pub fn boot_disk_bytes(dataset_bytes: u64) -> u64 {
@@ -171,6 +191,19 @@ impl RunConfig {
                 flags.memory_gib
             );
         }
+        let dataset_bytes = (flags.dataset_gib * 1024.0 * 1024.0 * 1024.0) as u64;
+        let needed = required_guest_memory_bytes(dataset_bytes);
+        let have = flags.memory_gib.saturating_mul(1024 * 1024 * 1024);
+        if needed > have {
+            bail!(
+                "dataset/index will not fit in VM memory: expected index RSS {} bytes (~0.85x dataset) plus {} GiB headroom is {} bytes, but --memory-gib {} is {} bytes",
+                expected_index_rss_bytes(dataset_bytes),
+                INDEX_MEMORY_HEADROOM_GIB,
+                needed,
+                flags.memory_gib,
+                have
+            );
+        }
         if flags.cpus == 0 || flags.cpus > 16 {
             bail!("--cpus must be between 1 and 16, got {}", flags.cpus);
         }
@@ -189,7 +222,7 @@ impl RunConfig {
             dry_run: dry_run || flags.dry_run,
             forks: flags.forks,
             try_eight: flags.try_eight,
-            dataset_bytes: (flags.dataset_gib * 1024.0 * 1024.0 * 1024.0) as u64,
+            dataset_bytes,
             memory_gib: flags.memory_gib,
             cpus: flags.cpus,
             image: flags.image,
@@ -445,6 +478,16 @@ mod tests {
         assert_eq!(phase_free_needed(&cfg, "isolation"), (3 + 2) * gib);
         assert_eq!(phase_free_needed(&cfg, "start"), expected_peak_bytes(&cfg));
         assert_eq!(boot_disk_bytes(cfg.dataset_bytes), 12 * gib);
+        assert!(required_guest_memory_bytes(cfg.dataset_bytes) <= 4 * gib);
+    }
+
+    #[test]
+    fn rejects_dataset_that_cannot_fit_in_vm_memory() {
+        let mut f = flags();
+        f.dataset_gib = 4.0;
+        f.memory_gib = 4;
+        let err = RunConfig::from_flags(f, false).unwrap_err().to_string();
+        assert!(err.contains("will not fit in VM memory"));
     }
 
     #[test]

@@ -22,6 +22,10 @@ pub struct Timings {
 pub struct TenantLatency {
     pub fork: String,
     pub queries: u64,
+    #[serde(default)]
+    pub successes: u64,
+    #[serde(default)]
+    pub errors: u64,
     pub p50_us: u64,
     pub p99_us: u64,
 }
@@ -37,6 +41,8 @@ pub struct MemoryReport {
     pub worker_memory_in_use_after: u64,
     pub peak_worker_memory_in_use_during_load: u64,
     pub load_memory_samples: Vec<u64>,
+    #[serde(default)]
+    pub load_memory_failed_samples: u64,
     pub loaded_index_rss_kb: u64,
 }
 
@@ -85,8 +91,8 @@ impl KillTestReport {
         out.push_str(&format!("concurrent load: {} s\n", self.timings.load_secs));
         for lat in &self.timings.load_latency {
             out.push_str(&format!(
-                "  {} queries={} p50={} us p99={} us\n",
-                lat.fork, lat.queries, lat.p50_us, lat.p99_us
+                "  {} successes={} errors={} p50={} us p99={} us\n",
+                lat.fork, lat.successes, lat.errors, lat.p50_us, lat.p99_us
             ));
         }
         out.push_str(&format!(
@@ -102,10 +108,11 @@ impl KillTestReport {
         out.push_str("\nDirty pages (delta gates PASS/FAIL; absolute is pre-fork heap info)\n");
         for sample in &self.memory.dirty {
             out.push_str(&format!(
-                "  {} delta={} KiB post-start={} post-query={} absolute={} KiB rss {}->{} anon-dirty {}->{} file-dirty {}->{} vmas {}->{}\n",
+                "  {} delta={} KiB post-start={} first-query-delta={} post-query={} absolute={} KiB rss {}->{} anon-dirty {}->{} file-dirty {}->{} vmas {}->{}\n",
                 sample.fork,
                 sample.delta_private_dirty_kb,
                 sample.post_start_private_dirty_kb,
+                sample.first_query_delta_private_dirty_kb,
                 sample.post_query_private_dirty_kb,
                 sample.absolute_private_dirty_kb,
                 sample.post_start_rss_kb,
@@ -173,8 +180,8 @@ impl KillTestReport {
         ));
         for lat in &self.timings.load_latency {
             out.push_str(&format!(
-                "- {} under load: queries={} p50={} us p99={} us\n",
-                lat.fork, lat.queries, lat.p50_us, lat.p99_us
+                "- {} under load: successes={} errors={} p50={} us p99={} us\n",
+                lat.fork, lat.successes, lat.errors, lat.p50_us, lat.p99_us
             ));
         }
         out.push_str("\n## Memory\n\n");
@@ -189,10 +196,11 @@ impl KillTestReport {
         out.push_str("Delta is post-query minus post-start. Absolute Private_Dirty includes heap dirtied before the point and is info only.\n\n");
         for sample in &self.memory.dirty {
             out.push_str(&format!(
-                "- {}: delta {} KiB; post-start {}; post-query {}; absolute {} KiB\n",
+                "- {}: delta {} KiB; post-start {}; first-query delta {}; post-query {}; absolute {} KiB\n",
                 sample.fork,
                 sample.delta_private_dirty_kb,
                 sample.post_start_private_dirty_kb,
+                sample.first_query_delta_private_dirty_kb,
                 sample.post_query_private_dirty_kb,
                 sample.absolute_private_dirty_kb
             ));
@@ -264,6 +272,7 @@ mod tests {
                 worker_memory_in_use_after: 2,
                 peak_worker_memory_in_use_during_load: 2,
                 load_memory_samples: vec![2],
+                load_memory_failed_samples: 0,
                 loaded_index_rss_kb: 50,
             },
             isolation: vec![],

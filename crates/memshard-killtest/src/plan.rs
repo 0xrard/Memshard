@@ -27,6 +27,7 @@ MemShard kill-test plan
   startup limit:       {startup} ms
   concurrent load:     {load} s from every tenant at once
   expected peak:       {peak} bytes
+  expected index RSS:  {index_rss} bytes (~0.85x dataset) + {headroom} GiB headroom
 
 {phases}
 Steps
@@ -36,7 +37,7 @@ Steps
   4. Copy the guest binary in, generate the dataset, build a Tantivy RAM index, load it into process RAM, serve queries.
   5. Measure cold load on a fresh machine with a similarly grown boot disk, then delete that machine before forks.
   6. Capture a point of the loaded loader, wait until ready, delete the loader.
-  7. Start {forks} forks, each on its own network, Egress::Nothing. Capture smaps_rollup after start.
+  7. Start {forks} forks, each on its own network, Egress::Nothing. Wait until the serve port is up with /health (no index query), then capture smaps_rollup before the first query.
   8. Fire the query workload from every tenant at once for {load} s; sample worker memory_in_use; gate RAM ratio on the peak.
   9. Capture smaps_rollup again; gate dirty pages on the post-query minus post-start delta.
  10. Probe isolation: same-network peers, per-tenant peers, other machines, cluster nodes,
@@ -63,6 +64,8 @@ This plan creates nothing.
         startup = config.startup_limit_ms,
         load = config.load_secs,
         peak = config::expected_peak_bytes(config),
+        index_rss = config::expected_index_rss_bytes(config.dataset_bytes),
+        headroom = config::INDEX_MEMORY_HEADROOM_GIB,
         phases = config::render_phase_peaks(config),
     )
 }

@@ -96,3 +96,7 @@ Production dry-run does not construct `LiveCluster`. `execute` still builds a `D
 | OCI create sets `sleep infinity` and clears image args so Debian `CMD ["bash"]` cannot become `sleep infinity bash` | `live.rs` (`create_machine`); source test `live_deletes_are_guarded_by_assert_owned` |
 | Loader and cold boot disks are grown only after an ownership check, so a 2–3 GiB dataset fits | `live.rs` (`grow_disk`), `run.rs`, `config.rs` (`boot_disk_bytes`) |
 | Dirty-page gate uses the post-query minus post-start `Private_Dirty` delta | `run.rs`, `thresholds.rs` (`dirty_check`); test `dirty_delta_ignores_pre_fork_heap` |
+| Fork dirty baseline is taken after `/health` and before any query | `run.rs` (`wait_ready`), guest `serve.rs` (`check_health`) |
+| Workload counts HTTP errors; RAM and dirty gates are INVALID if error rate > 1% or a tenant has zero successes | `serve.rs` (`run_workload_for`), `thresholds.rs` (`workload_check`) |
+| RAM gate is INVALID with fewer than 10 valid samples or a host-memory delta `<= 0` | `run.rs` (`concurrent_load`), `thresholds.rs` (`ram_ratio_check`) |
+| Dataset/index must fit in `--memory-gib`: ~0.85x dataset RSS + 1 GiB headroom | `config.rs` (`required_guest_memory_bytes`); test `rejects_dataset_that_cannot_fit_in_vm_memory` |

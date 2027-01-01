@@ -13,8 +13,8 @@ The guest copies the Tantivy index into a RAM directory, touches every copied by
 | # | Question | How it is measured | PASS rule |
 | --- | --- | --- | --- |
 | 1 | Did the loader actually hold a multi-GiB index in RAM? | After serve starts, read guest `smaps_rollup` Rss for the serve process and print it. | For a dataset of at least 2 GiB, loaded RSS is at least 1 GiB. |
-| 2 | Do read-only queries dirty too many **new** heap pages? | Capture `smaps_rollup` (`Private_Dirty`, `Private_Clean`, Rss) and a `/proc/<pid>/smaps` VMA summary right after start-from-point, run a concurrent query load, then capture again. Gate on the Private_Dirty delta. Absolute Private_Dirty is reported as pre-fork heap info. | Every fork delta stays at or under 15% of the loaded serve-process RSS (configurable). |
-| 3 | Does host RAM stay low while every tenant queries at once? | Fire the workload from all forks together for `--load-secs` (default 60). Sample worker `memory_in_use` during the load. Gate on the peak delta versus one loaded VM. Report p50/p99 latency per tenant. | Peak ratio `<= 2.0` (configurable). |
+| 2 | Do read-only queries dirty too many **new** heap pages? | After start-from-point, wait with `/health` (no index query), capture the smaps baseline, run the first query and record that dirtying, then run the concurrent load and capture again. Gate on the Private_Dirty delta from the pre-query baseline. Absolute Private_Dirty is reported as pre-fork heap info. | Every fork delta stays at or under 15% of the loaded serve-process RSS (configurable). The gate is INVALID if the workload error rate is over 1% or any tenant has zero successful queries. |
+| 3 | Does host RAM stay low while every tenant queries at once? | Fire the workload from all forks together for `--load-secs` (default 60). Sample worker `memory_in_use` during the load. Gate on the peak delta versus one loaded VM. Report p50/p99 latency and success/error counts per tenant. | Peak ratio `<= 2.0` (configurable). INVALID if fewer than 10 valid samples or the host-memory delta is `<= 0`. |
 | 4 | Is the first query on a fork much faster than a cold load? | Cold path on a fresh machine that is deleted before forks. Warm path: fork startup and first query against the server carried in the Point. | Median fork first query is at least 5× faster than cold load. Fork startup target is `< 1s`. |
 | 5 | Is tenant isolation actually tight? | From inside a fork, TCP-probe same-network peers, per-tenant peers, a canary, cluster nodes, host services, metadata, and `1.1.1.1:443`. | Internet, cluster nodes, host services, metadata, and per-tenant peers must be blocked. Same-network reachability is a finding. |
 
@@ -27,7 +27,7 @@ DuckDB in-memory analytics is a strong product fit, but even read-only SQL can a
 ## Defaults for a 32 GiB single-node cluster
 
 - `--dataset-gib 2.5`
-- `--memory-gib 4` (index RSS plus OS headroom)
+- `--memory-gib 4` (refused unless ~0.85x dataset RSS + 1 GiB headroom fits)
 - `--forks 6`
 - `--load-secs 60`
 - Sequential phases: cold VM deleted before forks; loader deleted after the point; isolation extras after the RAM measurement.

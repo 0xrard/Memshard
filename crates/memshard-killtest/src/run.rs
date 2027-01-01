@@ -1,8 +1,10 @@
 //! The live kill-test. Measures dirty pages, host RAM, timings and isolation.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use tokio::task::JoinSet;
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -14,8 +16,8 @@ use crate::connect;
 use crate::live::LiveCluster;
 use crate::report::{KillTestReport, MemoryReport, TenantLatency, Timings};
 use crate::thresholds::{
-    dirty_check, isolation_check, loaded_rss_check, ram_ratio_check, speed_check, startup_check,
-    DirtySample, IsolationRow, Reachability,
+    dirty_check, invalidate_check, isolation_check, loaded_rss_check, ram_ratio_check, speed_check,
+    startup_check, workload_check, DirtySample, IsolationRow, Reachability,
 };
 use crate::verdict::Verdict;
 
@@ -41,8 +43,24 @@ struct SmapsJson {
 #[derive(Debug, Deserialize)]
 struct WorkloadJson {
     queries: u64,
+    #[serde(default)]
+    successes: u64,
+    #[serde(default)]
+    errors: u64,
     p50_us: u64,
     p99_us: u64,
+}
+
+struct LoadOutcome {
+    latency: Vec<TenantLatency>,
+    peak_used: u64,
+    samples: Vec<u64>,
+    failed_samples: u64,
+}
+
+enum LoadTask {
+    Sampled,
+    Tenant(TenantLatency),
 }
 
 struct Deadline {
@@ -262,20 +280,25 @@ async fn run_live_phases(cluster: Arc<dyn ClusterApi>, config: &RunConfig) -> Re
             )
             .await?;
         startup_ms.push(started.elapsed().as_millis() as u64);
+        wait_ready(cluster.as_ref(), &fork.id, &config.run_id).await?;
+        let baseline = read_serve_smaps(cluster.as_ref(), &fork.id, &config.run_id).await?;
         let q_started = Instant::now();
-        wait_health(cluster.as_ref(), &fork.id, &config.run_id).await?;
         first_query_once(cluster.as_ref(), &fork.id, &config.run_id).await?;
         first_query_ms.push(q_started.elapsed().as_millis() as u64);
-        post_start.push(read_serve_smaps(cluster.as_ref(), &fork.id, &config.run_id).await?);
+        let after_first = read_serve_smaps(cluster.as_ref(), &fork.id, &config.run_id).await?;
+        post_start.push((baseline, after_first));
         forks.push(fork);
     }
 
     deadline.check("concurrent load")?;
-    let (load_latency, peak_used, load_samples) =
-        concurrent_load(cluster.clone(), config, &forks).await?;
+    let load = concurrent_load(cluster.clone(), config, &forks).await?;
+    let load_latency = load.latency;
+    let peak_used = load.peak_used;
+    let load_samples = load.samples;
+    let failed_samples = load.failed_samples;
 
     let mut dirty = Vec::new();
-    for (fork, start) in forks.iter().zip(post_start.iter()) {
+    for (fork, (start, after_first)) in forks.iter().zip(post_start.iter()) {
         let after = read_serve_smaps(cluster.as_ref(), &fork.id, &config.run_id).await?;
         dirty.push(DirtySample {
             fork: fork.name.clone(),
@@ -294,6 +317,10 @@ async fn run_live_phases(cluster: Arc<dyn ClusterApi>, config: &RunConfig) -> Re
             post_query_file_private_dirty_kb: after.file_private_dirty_kb,
             post_start_vma_count: start.vma_count,
             post_query_vma_count: after.vma_count,
+            after_first_query_private_dirty_kb: after_first.private_dirty_kb,
+            first_query_delta_private_dirty_kb: after_first
+                .private_dirty_kb
+                .saturating_sub(start.private_dirty_kb),
             absolute_private_dirty_kb: after.private_dirty_kb,
             rss_kb: after.rss_kb,
         });
@@ -301,7 +328,7 @@ async fn run_live_phases(cluster: Arc<dyn ClusterApi>, config: &RunConfig) -> Re
 
     let after_used = peak_used;
     let host_ram = worker_delta(before_used, peak_used);
-    let ram_ratio = if loaded_vm_bytes == 0 {
+    let ram_ratio = if loaded_vm_bytes == 0 || host_ram == 0 {
         0.0
     } else {
         host_ram as f64 / loaded_vm_bytes as f64
@@ -365,10 +392,24 @@ async fn run_live_phases(cluster: Arc<dyn ClusterApi>, config: &RunConfig) -> Re
     }
 
     let first_query = median(&first_query_ms);
+    let workload = workload_check(&load_latency);
+    let mut dirty_gate = dirty_check(&dirty, loaded_smaps.rss_kb, config.dirty_fraction_limit);
+    let mut ram_gate = ram_ratio_check(
+        host_ram,
+        loaded_vm_bytes,
+        config.ram_ratio_limit,
+        load_samples.len(),
+        failed_samples as usize,
+    );
+    if !workload.pass {
+        dirty_gate = invalidate_check(dirty_gate, "query workload was not trustworthy");
+        ram_gate = invalidate_check(ram_gate, "query workload was not trustworthy");
+    }
     let checks = vec![
         loaded_rss_check(config.dataset_bytes, loaded_smaps.rss_kb),
-        dirty_check(&dirty, loaded_smaps.rss_kb, config.dirty_fraction_limit),
-        ram_ratio_check(host_ram, loaded_vm_bytes, config.ram_ratio_limit),
+        workload,
+        dirty_gate,
+        ram_gate,
         speed_check(cold_ms, first_query, config.speedup_min),
         startup_check(&startup_ms, config.startup_limit_ms),
         isolation_check(&isolation, true),
@@ -397,6 +438,7 @@ async fn run_live_phases(cluster: Arc<dyn ClusterApi>, config: &RunConfig) -> Re
             worker_memory_in_use_after: after_used,
             peak_worker_memory_in_use_during_load: peak_used,
             load_memory_samples: load_samples,
+            load_memory_failed_samples: failed_samples,
             loaded_index_rss_kb: loaded_smaps.rss_kb,
         },
         isolation,
@@ -416,26 +458,35 @@ async fn concurrent_load(
     cluster: Arc<dyn ClusterApi>,
     config: &RunConfig,
     forks: &[crate::cluster::MachineInfo],
-) -> Result<(Vec<TenantLatency>, u64, Vec<u64>)> {
+) -> Result<LoadOutcome> {
     let stop = Arc::new(AtomicBool::new(false));
     let _stop_on_drop = StopFlag(stop.clone());
     let samples = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let failed_samples = Arc::new(AtomicU64::new(0));
+    let mut tasks = JoinSet::new();
+
     let sampler_cluster = cluster.clone();
     let sampler_stop = stop.clone();
     let sampler_samples = samples.clone();
-    let sampler = tokio::spawn(async move {
+    let sampler_failed = failed_samples.clone();
+    tasks.spawn(async move {
         while !sampler_stop.load(Ordering::SeqCst) {
-            if let Ok(nodes) = sampler_cluster.nodes().await {
-                sampler_samples
-                    .lock()
-                    .expect("samples")
-                    .push(sum_worker_in_use(&nodes));
+            match sampler_cluster.nodes().await {
+                Ok(nodes) => match worker_in_use_sample(&nodes) {
+                    Some(used) => sampler_samples.lock().expect("samples").push(used),
+                    None => {
+                        sampler_failed.fetch_add(1, Ordering::SeqCst);
+                    }
+                },
+                Err(_) => {
+                    sampler_failed.fetch_add(1, Ordering::SeqCst);
+                }
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
+        Ok(LoadTask::Sampled)
     });
 
-    let mut tasks = Vec::new();
     let timeout = config.load_secs.saturating_add(30);
     let duration = config.load_secs.to_string();
     for fork in forks {
@@ -444,7 +495,7 @@ async fn concurrent_load(
         let name = fork.name.clone();
         let run_id = config.run_id.clone();
         let duration = duration.clone();
-        tasks.push(tokio::spawn(async move {
+        tasks.spawn(async move {
             let addr = format!("127.0.0.1:{QUERY_PORT}");
             let (code, out) = cluster
                 .exec(
@@ -467,27 +518,52 @@ async fn concurrent_load(
             }
             let parsed: WorkloadJson = serde_json::from_str(out.trim())
                 .with_context(|| format!("parse workload json from {name}: {out}"))?;
-            Ok::<_, anyhow::Error>(TenantLatency {
+            let successes = if parsed.successes > 0 {
+                parsed.successes
+            } else {
+                parsed.queries
+            };
+            Ok(LoadTask::Tenant(TenantLatency {
                 fork: name,
-                queries: parsed.queries,
+                queries: successes,
+                successes,
+                errors: parsed.errors,
                 p50_us: parsed.p50_us,
                 p99_us: parsed.p99_us,
-            })
-        }));
+            }))
+        });
     }
 
     let mut latency = Vec::new();
-    for task in tasks {
-        latency.push(task.await.context("workload task")??);
+    let expected_tenants = forks.len();
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok(Ok(LoadTask::Tenant(row))) => latency.push(row),
+            Ok(Ok(LoadTask::Sampled)) => {}
+            Ok(Err(err)) => {
+                stop.store(true, Ordering::SeqCst);
+                tasks.abort_all();
+                return Err(err);
+            }
+            Err(err) => {
+                stop.store(true, Ordering::SeqCst);
+                tasks.abort_all();
+                bail!("concurrent load task failed: {err}");
+            }
+        }
+        if latency.len() == expected_tenants {
+            stop.store(true, Ordering::SeqCst);
+        }
     }
-    stop.store(true, Ordering::SeqCst);
-    let _ = sampler.await;
     let load_samples = samples.lock().expect("samples").clone();
+    let failed = failed_samples.load(Ordering::SeqCst);
     let peak = load_samples.iter().copied().max().unwrap_or(0);
-    if peak == 0 {
-        bail!("no worker memory samples were recorded during concurrent load");
-    }
-    Ok((latency, peak, load_samples))
+    Ok(LoadOutcome {
+        latency,
+        peak_used: peak,
+        samples: load_samples,
+        failed_samples: failed,
+    })
 }
 
 struct StopFlag(Arc<AtomicBool>);
@@ -624,18 +700,16 @@ async fn start_server(cluster: &dyn ClusterApi, machine: &str, run_id: &str) -> 
     Ok(())
 }
 
-async fn wait_health(cluster: &dyn ClusterApi, machine: &str, run_id: &str) -> Result<()> {
+async fn wait_ready(cluster: &dyn ClusterApi, machine: &str, run_id: &str) -> Result<()> {
     for _ in 0..40 {
         let (code, _) = cluster
             .exec(
                 machine,
                 &[
                     GUEST_BIN_IN_GUEST,
-                    "workload",
+                    "health",
                     "--addr",
                     &format!("127.0.0.1:{QUERY_PORT}"),
-                    "--queries",
-                    "1",
                 ],
                 false,
                 10,
@@ -647,7 +721,12 @@ async fn wait_health(cluster: &dyn ClusterApi, machine: &str, run_id: &str) -> R
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    bail!("query server on {machine} did not become healthy")
+    bail!("query server on {machine} did not become ready")
+}
+
+async fn wait_health(cluster: &dyn ClusterApi, machine: &str, run_id: &str) -> Result<()> {
+    wait_ready(cluster, machine, run_id).await?;
+    first_query_once(cluster, machine, run_id).await
 }
 
 async fn first_query_once(cluster: &dyn ClusterApi, machine: &str, run_id: &str) -> Result<()> {
@@ -669,6 +748,16 @@ async fn first_query_once(cluster: &dyn ClusterApi, machine: &str, run_id: &str)
         .await?;
     if code != 0 {
         bail!("first query failed: {out}");
+    }
+    let parsed: WorkloadJson = serde_json::from_str(out.trim())
+        .with_context(|| format!("parse first-query json: {out}"))?;
+    let successes = if parsed.successes > 0 {
+        parsed.successes
+    } else {
+        parsed.queries
+    };
+    if successes == 0 || parsed.errors > 0 {
+        bail!("first query was not successful: {out}");
     }
     Ok(())
 }
@@ -1137,11 +1226,22 @@ fn require_free_capacity(
 }
 
 fn sum_worker_in_use(nodes: &[crate::cluster::NodeMemory]) -> u64 {
-    nodes
-        .iter()
-        .filter(|n| n.kind == "worker")
-        .filter_map(|n| n.memory_in_use)
-        .sum()
+    worker_in_use_sample(nodes).unwrap_or(0)
+}
+
+fn worker_in_use_sample(nodes: &[crate::cluster::NodeMemory]) -> Option<u64> {
+    let mut total = 0_u64;
+    let mut workers = 0_u32;
+    for node in nodes.iter().filter(|n| n.kind == "worker") {
+        let used = node.memory_in_use?;
+        total = total.saturating_add(used);
+        workers += 1;
+    }
+    if workers == 0 {
+        None
+    } else {
+        Some(total)
+    }
 }
 
 fn worker_delta(before: u64, after: u64) -> u64 {

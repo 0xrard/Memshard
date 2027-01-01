@@ -94,6 +94,8 @@ fn query_param(path: &str, key: &str) -> Option<String> {
 #[derive(Debug, serde::Serialize)]
 pub struct WorkloadReport {
     pub queries: u64,
+    pub successes: u64,
+    pub errors: u64,
     pub hits: u64,
     pub duration_ms: u64,
     pub p50_us: u64,
@@ -113,6 +115,8 @@ pub fn run_workload_for(
     let started = std::time::Instant::now();
     let deadline = duration_secs.map(|s| started + std::time::Duration::from_secs(s));
     let mut hits = 0_u64;
+    let mut successes = 0_u64;
+    let mut errors = 0_u64;
     let mut latencies = Vec::new();
     let mut i = 0_u32;
     loop {
@@ -122,7 +126,7 @@ pub fn run_workload_for(
             }
         }
         if let Some(end) = deadline {
-            if std::time::Instant::now() >= end && !latencies.is_empty() {
+            if std::time::Instant::now() >= end && i > 0 {
                 break;
             }
         }
@@ -131,15 +135,19 @@ pub fn run_workload_for(
         }
         let q = terms[i as usize % terms.len()];
         let q_started = std::time::Instant::now();
-        let body = http_get(addr, &format!("/query?q={q}&n=10"))?;
-        latencies.push(q_started.elapsed().as_micros() as u64);
-        if let Some(n) = body
-            .split("\"hits\":")
-            .nth(1)
-            .and_then(|rest| rest.split('}').next())
-            .and_then(|n| n.parse::<u64>().ok())
-        {
-            hits += n;
+        match http_get(addr, &format!("/query?q={q}&n=10")) {
+            Ok((200, body)) => {
+                if let Some(n) = parse_hits(&body) {
+                    successes += 1;
+                    hits += n;
+                    latencies.push(q_started.elapsed().as_micros() as u64);
+                } else {
+                    errors += 1;
+                }
+            }
+            Ok(_) | Err(_) => {
+                errors += 1;
+            }
         }
         i = i.saturating_add(1);
         if queries.is_none() && deadline.is_none() {
@@ -148,12 +156,31 @@ pub fn run_workload_for(
     }
     latencies.sort_unstable();
     Ok(WorkloadReport {
-        queries: latencies.len() as u64,
+        queries: successes,
+        successes,
+        errors,
         hits,
         duration_ms: started.elapsed().as_millis() as u64,
         p50_us: percentile(&latencies, 50),
         p99_us: percentile(&latencies, 99),
     })
+}
+
+fn parse_hits(body: &str) -> Option<u64> {
+    body.split("\"hits\":")
+        .nth(1)
+        .and_then(|rest| rest.split('}').next())
+        .and_then(|n| n.parse::<u64>().ok())
+}
+
+/// GET `/health`. This path returns `{"ok":true}` and does not search the index.
+pub fn check_health(addr: &str) -> Result<()> {
+    let (status, body) = http_get(addr, "/health")?;
+    if status == 200 && body.contains("\"ok\":true") {
+        Ok(())
+    } else {
+        anyhow::bail!("health check failed: status {status} body {body}")
+    }
 }
 
 fn percentile(sorted: &[u64], pct: u64) -> u64 {
@@ -164,12 +191,15 @@ fn percentile(sorted: &[u64], pct: u64) -> u64 {
     sorted[idx]
 }
 
-fn http_get(addr: &str, path: &str) -> Result<String> {
+fn http_get(addr: &str, path: &str) -> Result<(u16, String)> {
     let mut stream = TcpStream::connect(addr).with_context(|| format!("connect {addr}"))?;
     stream.set_read_timeout(Some(Duration::from_secs(15)))?;
     let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes())?;
     let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line)?;
+    let status = parse_status(&status_line)?;
     let mut body = String::new();
     let mut in_body = false;
     loop {
@@ -184,7 +214,15 @@ fn http_get(addr: &str, path: &str) -> Result<String> {
             in_body = true;
         }
     }
-    Ok(body)
+    Ok((status, body))
+}
+
+fn parse_status(status_line: &str) -> Result<u16> {
+    status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .with_context(|| format!("parse HTTP status from {status_line:?}"))
 }
 
 pub fn find_listener_pid(port: u16) -> Result<u32> {
@@ -224,4 +262,24 @@ pub fn find_listener_pid(port: u16) -> Result<u32> {
         }
     }
     anyhow::bail!("no process owns listener inode {inode}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_status_reads_http_code() {
+        assert_eq!(parse_status("HTTP/1.1 200 OK\r\n").unwrap(), 200);
+        assert_eq!(
+            parse_status("HTTP/1.1 500 Internal Server Error\r\n").unwrap(),
+            500
+        );
+    }
+
+    #[test]
+    fn parse_hits_requires_hits_field() {
+        assert_eq!(parse_hits("{\"hits\":3}"), Some(3));
+        assert_eq!(parse_hits("{\"error\":\"boom\"}"), None);
+    }
 }

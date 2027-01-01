@@ -53,6 +53,11 @@ enum Command {
         #[arg(long)]
         ram: bool,
     },
+    /// Probe `/health` only. Does not search the index.
+    Health {
+        #[arg(long, default_value = "127.0.0.1:18080")]
+        addr: String,
+    },
     /// Run a read-only query workload against a local server.
     Workload {
         #[arg(long, default_value = "127.0.0.1:18080")]
@@ -102,6 +107,11 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Serve { dir, listen, ram } => serve::serve(&dir, &listen, ram),
+        Command::Health { addr } => {
+            serve::check_health(&addr)?;
+            println!("{{\"ok\":true}}");
+            Ok(())
+        }
         Command::Workload {
             addr,
             queries,

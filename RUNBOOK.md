@@ -95,8 +95,8 @@ A dataset of 2 GiB or more must show loaded serve RSS of at least 1 GiB. The rep
 Interpret:
 
 1. **Loaded index RSS.** For a 2–3 GiB dataset the serve process must hold at least 1 GiB RSS after the index is copied into a RAM directory and warmed.
-2. **Dirty pages.** The gate is the Private_Dirty **delta** (post-query minus post-start) as a fraction of loaded index RSS. Default limit 15%. Absolute Private_Dirty is printed as info: heap pages dirtied before the point stay Private_Dirty inside the guest even when the host shares them copy-on-write.
-3. **RAM ratio.** Peak worker `memory_in_use` sampled during the concurrent load, minus the pre-run baseline, divided by one loaded VM. Limit 2.0x. Other tenants on the same worker can skew the delta.
+2. **Dirty pages.** The baseline is taken after `/health` succeeds and before any query. The gate is the Private_Dirty **delta** (post-query minus that baseline) as a fraction of loaded index RSS. Default limit 15%. First-query dirtying is reported separately. Absolute Private_Dirty is printed as info: heap pages dirtied before the point stay Private_Dirty inside the guest even when the host shares them copy-on-write. The dirty and RAM gates are INVALID if any tenant has zero successful queries or the error rate is over 1%.
+3. **RAM ratio.** Peak worker `memory_in_use` sampled during the concurrent load, minus the pre-run baseline, divided by one loaded VM. Limit 2.0x. INVALID if fewer than 10 valid samples or the host-memory delta is `<= 0`. Other tenants on the same worker can skew the delta.
 4. **Timings.** Fork first query should be much faster than cold load. Fork startup should be under 1s. The report also prints p50/p99 query latency under the concurrent load.
 5. **Isolation.** Same-network peers may be reachable; that is a virtax fact. After per-tenant networks, peers, internet, cluster nodes, host services, and metadata must be blocked. A probe that fails to run is `Unknown` and fails the isolation check.
 
