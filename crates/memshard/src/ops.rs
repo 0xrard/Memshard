@@ -1,0 +1,381 @@
+//! Live control-plane operations. Every mutation is labelled and ownership-checked.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::{bail, Context, Result};
+use memshard_killtest::cleanup::{cleanup_run, CleanupGuard};
+use memshard_killtest::cluster::{ClusterApi, CreateMachine};
+use memshard_killtest::config::{self, boot_disk_bytes, resolve_guest_bin, validate_run_id};
+use memshard_killtest::live::LiveCluster;
+
+use crate::cli::{Cli, Command, IndexCommand, TenantCommand};
+use crate::guest;
+use crate::measure;
+use crate::state::{validate_tenant_name, GenerationState, TenantRecord};
+
+pub async fn dispatch(cli: Cli) -> Result<()> {
+    match &cli.command {
+        Command::Index {
+            command: IndexCommand::Build { .. },
+        } => index_build(&cli).await.map(|_| ()),
+        Command::Tenant {
+            command: TenantCommand::Add { name },
+        } => tenant_add(&cli, name).await,
+        Command::Tenant {
+            command: TenantCommand::Rm { name },
+        } => tenant_rm(&cli, name).await,
+        Command::Tenant {
+            command: TenantCommand::Ls,
+        } => tenant_ls(&cli).await,
+        Command::Query { tenant, q, n } => {
+            let body = query_tenant(&cli, tenant, q, *n).await?;
+            print!("{body}");
+            if !body.ends_with('\n') {
+                println!();
+            }
+            Ok(())
+        }
+        Command::Serve { listen } => crate::router::serve(&cli, listen).await,
+        Command::Status => status(&cli).await,
+        Command::Down { list_only } => down(&cli, *list_only).await,
+        Command::Bench { .. } => crate::bench::run(&cli).await,
+        Command::Refresh { dataset_gib } => refresh(&cli, *dataset_gib).await,
+    }
+}
+
+async fn connect_live() -> Result<Arc<LiveCluster>> {
+    Ok(Arc::new(LiveCluster::connect().await?))
+}
+
+fn resource(run_id: &str, role: &str) -> String {
+    format!("{}{role}", config::name_prefix(run_id))
+}
+
+struct IndexBuildSpec<'a> {
+    cli: &'a Cli,
+    run_id: &'a str,
+    dataset_bytes: u64,
+    memory_gib: u64,
+    cpus: u32,
+    image: &'a str,
+    guest_bytes: &'a [u8],
+}
+
+pub async fn index_build(cli: &Cli) -> Result<String> {
+    let Command::Index {
+        command:
+            IndexCommand::Build {
+                dataset_gib,
+                memory_gib,
+                cpus,
+                image,
+            },
+    } = &cli.command
+    else {
+        unreachable!()
+    };
+    let run_id = match &cli.run_id {
+        Some(id) => validate_run_id(id)?,
+        None => config::new_run_id(),
+    };
+    println!("run id: {run_id}");
+    let guest_bin = resolve_guest_bin(cli.guest_bin.clone())?;
+    let guest_bytes = std::fs::read(&guest_bin)
+        .with_context(|| format!("read guest binary {}", guest_bin.display()))?;
+    let dataset_bytes = (*dataset_gib * 1024.0 * 1024.0 * 1024.0) as u64;
+    let cluster = connect_live().await?;
+    let guard = CleanupGuard::new(run_id.clone(), cluster.clone());
+    let spec = IndexBuildSpec {
+        cli,
+        run_id: &run_id,
+        dataset_bytes,
+        memory_gib: *memory_gib,
+        cpus: *cpus,
+        image,
+        guest_bytes: &guest_bytes,
+    };
+    let result = index_build_inner(cluster.as_ref(), &spec).await;
+    match result {
+        Ok(()) => {
+            guard.disarm();
+            Ok(run_id)
+        }
+        Err(err) => {
+            eprintln!("index build failed; cleaning run {run_id}");
+            let _ = cleanup_run(cluster.as_ref(), &run_id, true).await;
+            guard.disarm();
+            Err(err)
+        }
+    }
+}
+
+async fn index_build_inner(cluster: &dyn ClusterApi, spec: &IndexBuildSpec<'_>) -> Result<()> {
+    measure::require_capacity(cluster, spec.memory_gib, "loader").await?;
+    let before_used = measure::sum_used(&cluster.nodes().await?);
+
+    let net = cluster
+        .create_network(&resource(spec.run_id, "net-loader"), spec.run_id, "loader")
+        .await?;
+    let disk = cluster
+        .create_boot_disk(
+            &resource(spec.run_id, "boot-loader"),
+            spec.image,
+            spec.run_id,
+            "loader",
+        )
+        .await?;
+    let disk = cluster
+        .grow_disk(&disk.id, boot_disk_bytes(spec.dataset_bytes), spec.run_id)
+        .await?;
+    let loader = cluster
+        .create_machine(
+            CreateMachine {
+                name: resource(spec.run_id, "loader"),
+                role: "loader".into(),
+                boot_disk: disk.id.clone(),
+                data_disk: None,
+                network: net.id.clone(),
+                point: None,
+                cpus: spec.cpus,
+                memory_gib: spec.memory_gib,
+                egress_nothing: true,
+            },
+            spec.run_id,
+        )
+        .await?;
+    guest::install_guest(cluster, &loader.id, spec.guest_bytes, spec.run_id).await?;
+    guest::require_guest_space(cluster, &loader.id, spec.dataset_bytes, spec.run_id).await?;
+    guest::prepare_index(cluster, &loader.id, spec.dataset_bytes, spec.run_id).await?;
+    guest::start_server(cluster, &loader.id, spec.run_id).await?;
+    guest::wait_health(cluster, &loader.id, spec.run_id).await?;
+    let rss = guest::loaded_rss_kb(cluster, &loader.id, spec.run_id).await?;
+    println!("loaded index RSS: {rss} KiB");
+    let after_load = measure::sum_used(&cluster.nodes().await?);
+    let loaded_delta = measure::worker_delta(before_used, after_load);
+    let loaded_vm_bytes = if loaded_delta > 0 {
+        loaded_delta
+    } else {
+        rss.saturating_mul(1024)
+    };
+    println!("one loaded VM host delta: {loaded_vm_bytes} bytes");
+
+    let generation = 1;
+    let point = cluster
+        .capture_point(
+            &loader.id,
+            &resource(spec.run_id, &format!("point-g{generation}")),
+            spec.run_id,
+        )
+        .await?;
+    let index_disk = cluster
+        .point_boot_disk(
+            &point.id,
+            &resource(spec.run_id, &format!("index-g{generation}")),
+            spec.run_id,
+        )
+        .await?;
+
+    cluster.stop_machine(&loader.id, spec.run_id).await?;
+    cluster.remove_machine(&loader.id, spec.run_id).await?;
+    cluster.remove_disk(&disk.id, spec.run_id).await?;
+    cluster.remove_network(&net.id, spec.run_id).await?;
+
+    let state = GenerationState {
+        run_id: spec.run_id.to_owned(),
+        generation,
+        point_id: point.id,
+        point_name: point.name,
+        dataset_bytes: spec.dataset_bytes,
+        memory_gib: spec.memory_gib,
+        cpus: spec.cpus,
+        image: spec.image.to_owned(),
+        loaded_rss_kb: rss,
+        loaded_vm_bytes,
+        index_disk_id: Some(index_disk.id),
+        tenants: Default::default(),
+    };
+    state.save(&spec.cli.state_dir)?;
+    println!(
+        "generation {} point {} ready; loader deleted",
+        state.generation, state.point_id
+    );
+    Ok(())
+}
+
+async fn tenant_add(cli: &Cli, name: &str) -> Result<()> {
+    let name = validate_tenant_name(name)?;
+    let mut state = GenerationState::load(&cli.state_dir)?;
+    if state.tenants.contains_key(&name) {
+        bail!("tenant {name} already exists");
+    }
+    let cluster = connect_live().await?;
+    let record = start_tenant(cluster.as_ref(), &state, &name).await?;
+    state.tenants.insert(name.clone(), record);
+    state.save(&cli.state_dir)?;
+    println!("tenant {name} ready");
+    Ok(())
+}
+
+pub async fn start_tenant(
+    cluster: &dyn ClusterApi,
+    state: &GenerationState,
+    name: &str,
+) -> Result<TenantRecord> {
+    let run_id = &state.run_id;
+    measure::require_capacity(cluster, state.memory_gib, &format!("tenant {name}")).await?;
+    let net = cluster
+        .create_network(&resource(run_id, &format!("net-{name}")), run_id, "tenant")
+        .await?;
+    let boot = cluster
+        .point_boot_disk(
+            &state.point_id,
+            &resource(run_id, &format!("boot-{name}")),
+            run_id,
+        )
+        .await?;
+    let started = std::time::Instant::now();
+    let machine = cluster
+        .create_machine(
+            CreateMachine {
+                name: resource(run_id, &format!("t-{name}")),
+                role: "tenant".into(),
+                boot_disk: boot.id.clone(),
+                data_disk: None,
+                network: net.id.clone(),
+                point: Some(state.point_id.clone()),
+                cpus: state.cpus,
+                memory_gib: state.memory_gib,
+                egress_nothing: true,
+            },
+            run_id,
+        )
+        .await?;
+    guest::wait_health(cluster, &machine.id, run_id).await?;
+    println!(
+        "tenant {name} started in {} ms",
+        started.elapsed().as_millis()
+    );
+    Ok(TenantRecord {
+        name: name.to_owned(),
+        machine_id: machine.id,
+        machine_name: machine.name,
+        network_id: net.id,
+        boot_disk_id: boot.id,
+        generation: state.generation,
+        ready: true,
+    })
+}
+
+async fn tenant_rm(cli: &Cli, name: &str) -> Result<()> {
+    let name = validate_tenant_name(name)?;
+    let mut state = GenerationState::load(&cli.state_dir)?;
+    let Some(tenant) = state.tenants.remove(&name) else {
+        bail!("tenant {name} is not in state");
+    };
+    let cluster = connect_live().await?;
+    remove_tenant(cluster.as_ref(), &state.run_id, &tenant).await?;
+    state.save(&cli.state_dir)?;
+    println!("tenant {name} removed");
+    Ok(())
+}
+
+pub async fn remove_tenant(
+    cluster: &dyn ClusterApi,
+    run_id: &str,
+    tenant: &TenantRecord,
+) -> Result<()> {
+    cluster.stop_machine(&tenant.machine_id, run_id).await?;
+    cluster.remove_machine(&tenant.machine_id, run_id).await?;
+    cluster.remove_disk(&tenant.boot_disk_id, run_id).await?;
+    cluster.remove_network(&tenant.network_id, run_id).await?;
+    Ok(())
+}
+
+async fn tenant_ls(cli: &Cli) -> Result<()> {
+    let state = GenerationState::load(&cli.state_dir)?;
+    if state.tenants.is_empty() {
+        println!("no tenants");
+        return Ok(());
+    }
+    for tenant in state.tenants.values() {
+        println!(
+            "{}  machine={}  generation={}  ready={}",
+            tenant.name, tenant.machine_id, tenant.generation, tenant.ready
+        );
+    }
+    Ok(())
+}
+
+pub async fn query_tenant(cli: &Cli, tenant: &str, q: &str, n: u32) -> Result<String> {
+    let tenant = validate_tenant_name(tenant)?;
+    let state = GenerationState::load(&cli.state_dir)?;
+    let record = state
+        .tenants
+        .get(&tenant)
+        .with_context(|| format!("unknown tenant {tenant}"))?;
+    let cluster = connect_live().await?;
+    guest::query_once(cluster.as_ref(), &record.machine_id, q, n, &state.run_id).await
+}
+
+async fn status(cli: &Cli) -> Result<()> {
+    let state = GenerationState::load(&cli.state_dir)?;
+    let cluster = connect_live().await?;
+    println!("run id: {}", state.run_id);
+    println!(
+        "generation {} point {} ({})",
+        state.generation, state.point_id, state.point_name
+    );
+    println!("loaded index RSS: {} KiB", state.loaded_rss_kb);
+    println!("one loaded VM: {} bytes", state.loaded_vm_bytes);
+    println!("tenants: {}", state.tenants.len());
+    for tenant in state.tenants.values() {
+        let phase = cluster
+            .get_machine(&tenant.machine_id)
+            .await
+            .map(|m| m.phase)
+            .unwrap_or_else(|_| "missing".into());
+        println!("  {}  {}  {phase}", tenant.name, tenant.machine_id);
+    }
+    let nodes = cluster.nodes().await?;
+    for node in nodes.iter().filter(|n| n.kind == "worker") {
+        println!(
+            "worker {} memory_in_use={:?} memory_total={:?}",
+            node.name, node.memory_in_use, node.memory_total
+        );
+    }
+    Ok(())
+}
+
+async fn down(cli: &Cli, list_only: bool) -> Result<()> {
+    let run_id = if let Some(id) = &cli.run_id {
+        validate_run_id(id)?
+    } else {
+        GenerationState::load(&cli.state_dir)?.run_id
+    };
+    let cluster = connect_live().await?;
+    let remaining = cleanup_run(cluster.as_ref(), &run_id, !list_only).await?;
+    if !list_only {
+        let path = GenerationState::path(&cli.state_dir);
+        if path.exists() {
+            std::fs::remove_file(&path)?;
+        }
+        if !remaining.is_empty() {
+            bail!("cleanup left resources for run id {run_id}");
+        }
+    }
+    Ok(())
+}
+
+async fn refresh(cli: &Cli, dataset_gib: f64) -> Result<()> {
+    crate::bench::refresh_generation(cli, dataset_gib).await
+}
+
+pub fn read_guest(cli: &Cli) -> Result<Vec<u8>> {
+    let guest_bin = resolve_guest_bin(cli.guest_bin.clone())?;
+    std::fs::read(&guest_bin).with_context(|| format!("read guest binary {}", guest_bin.display()))
+}
+
+pub fn state_dir(cli: &Cli) -> &Path {
+    &cli.state_dir
+}

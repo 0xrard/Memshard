@@ -811,6 +811,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "memshard"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "memshard-killtest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "memshard-guest"
 version = "0.1.0"
 dependencies = [
