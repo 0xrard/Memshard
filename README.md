@@ -91,6 +91,45 @@ Caveats: one node, nested virtualization, six tenants. Host RAM ratios use worke
 
 `memshard bench` adds the fair cold path: boot a fresh VM from a copy of the captured index disk and load that prebuilt index into RAM.
 
+## MemShard live validation
+
+These numbers are from `memshard` at commit `56d2a95`, run on 1 Jan 2027 against a real virtax 0.1.30 single-node cluster on a boxd machine with 8 vCPU and 32 GiB, nested virtualization. They are product-control-plane measurements, separate from the v6 kill-test table above.
+
+### `memshard bench`, 6 tenants, 0.5 GiB dataset, 2 GiB VMs, 30 s load
+
+| Item | Value |
+| --- | --- |
+| Fair cold (fresh VM loads prebuilt index from disk into RAM) | 12,191 ms |
+| From-scratch cold (generate + index + first query; not a fair comparison) | 58,316 ms |
+| Fork start max | 463 ms |
+| First query max | 74 ms |
+| Queries | 45,952 queries, 0 errors, p50 ~3.6 ms, p99 ~6.7–7.1 ms |
+| Dirty-page delta | first-query max 36 KiB; post-load max 888 KiB |
+| Host RAM vs one VM | **1.569x** pre-run baseline (gating) / 1.454x settled |
+| Isolation | PASS |
+
+### `memshard bench`, 8 tenants, same dataset and VM size
+
+| Item | Value |
+| --- | --- |
+| Fair cold | 11,949 ms |
+| Fork start max | 500 ms |
+| First query max | 49 ms |
+| Queries | 48,268 queries, 0 errors, p50 ~3.1–3.9 ms, p99 ~15–19 ms |
+| Dirty-page delta max | 940 KiB |
+| Host RAM vs one VM | **1.400x** pre-run baseline / 1.305x settled |
+| Isolation | PASS |
+
+### Hibernate / wake (`serve --idle-secs 15`)
+
+Both tenants hibernated. Worker `memory_in_use` fell from 4.27 GiB to 2.55 GiB, about 1.72 GiB reclaimed. Wake-on-query took 410 ms wall time versus 32 ms for a warm query. Selective wake was verified: querying one tenant woke that tenant only.
+
+### Refresh and the 2.5 GiB bench
+
+The pre-fix refresh run completed with **1 failed query out of 580** during rollover. Refresh drain, atomic state writes, and in-memory last-query tracking are **fixed after validation; re-validation pending**.
+
+`bench --tenants 6 --dataset-gib 2.5 --memory-gib 4` failed on `56d2a95` because fair cold health waited only about 10–14 s, which is shorter than loading a 2.5 GiB prebuilt index from disk into RAM. Cold health now waits up to 300 s by default (`--cold-health-secs`). **The 2.5 GiB bench will be re-run after that fix.** No 2.5 GiB product-bench numbers are reported here.
+
 ## Quickstart on a single-node virtax cluster
 
 Prerequisites:
@@ -155,8 +194,8 @@ These steps were used for the passing kill-test. They install a cluster; MemShar
 - `memshard bench` needs at least two tenants so the cross-tenant probe has a target.
 - Fair cold still pays VM boot plus loading the prebuilt index into RAM. It does not include dataset generation.
 - Refresh needs room for the old tenants plus one extra VM (loader, then one replacement). It does not start every new tenant before removing the old ones.
-- Hibernate/wake is wired to the official SDK. This tree has not re-measured wake latency on a live cluster.
 - After hibernate, do not trust guest wall-clock time. MemShard health and query paths wait on monotonic timeouts.
+- Refresh re-validation and the 2.5 GiB product bench are still pending after the fixes in this tree.
 - This tree's unit tests do not replace a live cluster run of `memshard bench`.
 
 ## License
