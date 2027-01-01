@@ -20,8 +20,9 @@ MemShard keeps one loaded generation and starts a separate machine per tenant fr
 - `memshard status` prints tenants, the current Point, and worker memory from the virtax API.
 - `memshard bench` reprints the headline numbers with a **fair** cold baseline: a fresh VM that loads a **prebuilt** index from disk into RAM. The old from-scratch number is still printed and labelled.
 - `memshard down` lists, then deletes, only the resources this run created.
+- `memshard refresh` builds a new generation Point, starts replacement tenants one at a time, switches that tenant's route, then removes the old fork. Old tenants keep answering until their own route moves. The previous Point stays until `memshard down`.
 
-Index refresh without downtime and idle hibernate/wake are the next control-plane steps. The CLI already has `memshard refresh`; treat it as in progress until that step is finished.
+Idle hibernate/wake is the remaining optional step.
 
 ## How MemShard uses virtax
 
@@ -119,6 +120,7 @@ export VIRTAX_API_KEY='...'            # never echo this
 # then: curl 'http://127.0.0.1:8080/t/acme/query?q=alpha'
 ./target/release/memshard status
 ./target/release/memshard bench --tenants 6 --dataset-gib 2.5 --memory-gib 4 --load-secs 60
+./target/release/memshard refresh --dataset-gib 2.5
 ./target/release/memshard down
 ```
 
@@ -152,7 +154,8 @@ These steps were used for the passing kill-test. They install a cluster; MemShar
 - Same-network peers are reachable. Isolation depends on one network per tenant.
 - `memshard bench` needs at least two tenants so the cross-tenant probe has a target.
 - Fair cold still pays VM boot plus loading the prebuilt index into RAM. It does not include dataset generation.
-- Refresh and idle hibernate are not finished product features yet.
+- Refresh needs room for the old tenants plus one extra VM (loader, then one replacement). It does not start every new tenant before removing the old ones.
+- Idle hibernate is not finished yet.
 - This tree's unit tests do not replace a live cluster run of `memshard bench`.
 
 ## License

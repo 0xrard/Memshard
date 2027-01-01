@@ -368,7 +368,7 @@ async fn down(cli: &Cli, list_only: bool) -> Result<()> {
 }
 
 async fn refresh(cli: &Cli, dataset_gib: f64) -> Result<()> {
-    crate::bench::refresh_generation(cli, dataset_gib).await
+    crate::refresh::refresh_generation(cli, dataset_gib).await
 }
 
 pub fn read_guest(cli: &Cli) -> Result<Vec<u8>> {
