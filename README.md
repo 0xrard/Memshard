@@ -4,32 +4,43 @@ This repository is a **CLI/harness only**. It is not a web app. Nothing here is 
 
 MemShard asks whether one virtax machine can load a multi-GB read-only search index into RAM, capture a Point, and then start N isolated tenant machines from that Point that share the warm index copy-on-write.
 
-The harness decides in at most three hours of wall clock whether that idea is viable. It **measures** the four kill criteria. It does not assume them.
+The harness decides in at most three hours of wall clock whether that idea is viable. It **measures** the kill criteria. It does not assume them.
 
 ## What it tests
 
-The guest keeps a Tantivy index in a RAM directory. Tantivy was chosen over DuckDB because a committed Tantivy index is immutable: read-only queries do not rewrite posting lists. Query scratch space can still dirty some heap pages; that is exactly what check 1 measures.
+The guest copies the Tantivy index into a RAM directory, touches every copied byte, warms a long-lived reader, and serves queries from that in-process copy. Tantivy was chosen over DuckDB because a committed Tantivy index is immutable: read-only queries do not rewrite posting lists.
 
 | # | Question | How it is measured | PASS rule |
 | --- | --- | --- | --- |
-| 1 | Do read-only queries dirty too many heap pages? | After a fixed 40-query workload, read guest `/proc/<pid>/smaps_rollup` `Private_Dirty` for the serve process on every fork. Also record worker `memory_in_use` / `memory_given` from the virtax SDK. | Every fork stays at or under 15% of the loaded serve-process RSS (configurable). |
-| 2 | Does host RAM stay low with 6 (optionally 8) forks querying? | Sum of worker `memory_in_use` after the forks, minus the pre-run baseline, divided by the RAM attributed to one loaded VM. | Ratio `<= 2.0` (configurable). The report prints the ratio. |
-| 3 | Is the first query on a fork much faster than a cold load? | Cold path: fresh machine, generate dataset, build on-disk index, first query. Warm path: fork startup time and first query against the already-running server carried in the Point. | Median fork first query is at least 5× faster than cold load. Fork startup target is `< 1s`. |
-| 4 | Is tenant isolation actually tight? | From inside a fork, TCP-probe (a) a peer on the **same** network, (b) a peer on another tenant network, (c) a canary machine, cluster node addresses, host services, metadata addresses, (d) `1.1.1.1:443`. | Internet, cluster nodes, host services, metadata, and **per-tenant** peers must be blocked. Same-network reachability is reported as a finding. virtax isolates by network, so the harness puts each tenant on its own network. |
+| 1 | Did the loader actually hold a multi-GiB index in RAM? | After serve starts, read guest `smaps_rollup` Rss for the serve process and print it. | For a dataset of at least 2 GiB, loaded RSS is at least 1 GiB. |
+| 2 | Do read-only queries dirty too many **new** heap pages? | Capture `smaps_rollup` (`Private_Dirty`, `Private_Clean`, Rss) and a `/proc/<pid>/smaps` VMA summary right after start-from-point, run a concurrent query load, then capture again. Gate on the Private_Dirty delta. Absolute Private_Dirty is reported as pre-fork heap info. | Every fork delta stays at or under 15% of the loaded serve-process RSS (configurable). |
+| 3 | Does host RAM stay low while every tenant queries at once? | Fire the workload from all forks together for `--load-secs` (default 60). Sample worker `memory_in_use` during the load. Gate on the peak delta versus one loaded VM. Report p50/p99 latency per tenant. | Peak ratio `<= 2.0` (configurable). |
+| 4 | Is the first query on a fork much faster than a cold load? | Cold path on a fresh machine that is deleted before forks. Warm path: fork startup and first query against the server carried in the Point. | Median fork first query is at least 5× faster than cold load. Fork startup target is `< 1s`. |
+| 5 | Is tenant isolation actually tight? | From inside a fork, TCP-probe same-network peers, per-tenant peers, a canary, cluster nodes, host services, metadata, and `1.1.1.1:443`. | Internet, cluster nodes, host services, metadata, and per-tenant peers must be blocked. Same-network reachability is a finding. |
 
 A single `PASS` or `FAIL` is printed to stdout and written to `results/<run-id>.json` and `results/<run-id>.md`.
 
 ## Why Tantivy
 
-DuckDB in-memory analytics is a strong product fit, but even read-only SQL can allocate hash tables and update buffer-manager metadata. Tantivy searchers are built for concurrent read-only queries against an immutable index. That gives the kill-test the cleanest shot at low `Private_Dirty` after reads. If Tantivy still dirties too much, MemShard fails honestly.
+DuckDB in-memory analytics is a strong product fit, but even read-only SQL can allocate hash tables and update buffer-manager metadata. Tantivy searchers are built for concurrent read-only queries against an immutable index. That gives the kill-test the cleanest shot at a small Private_Dirty **delta** after reads. If Tantivy still dirties too many new pages, MemShard fails honestly.
+
+## Defaults for a 32 GiB single-node cluster
+
+- `--dataset-gib 2.5`
+- `--memory-gib 4` (index RSS plus OS headroom)
+- `--forks 6`
+- `--load-secs 60`
+- Sequential phases: cold VM deleted before forks; loader deleted after the point; isolation extras after the RAM measurement.
+- Loader and cold boot disks are grown so the dataset and index fit. virtax image disks otherwise stay near the image size.
+- Expected peak: 27 GiB allocated (6×4 + 3) plus 2 GiB host reserve = **29 GiB**.
 
 ## Prerequisites
 
 - Rust 1.100 or later (`rust-toolchain.toml` pins 1.101.0).
-- Access to your **existing** virtax cluster on Boxd.
+- Access to a virtax cluster, including a single-node install inside a boxd.sh machine.
 - Credentials: `VIRTAX_API` and `VIRTAX_API_KEY`, or a `vx login` session in `~/.config/virtax/session.json` (or `$XDG_CONFIG_HOME/virtax/session.json`).
 - The cluster must be able to pull `docker.io/library/debian:bookworm-slim` (or the image you pass with `--image`). That pull is done by the cluster when a disk is made, not by this harness.
-- Enough worker RAM for one loaded VM plus copy-on-write dirtied pages. Default machine size is 6 GiB.
+- Worker **free** memory of at least the printed expected peak.
 
 Never hardcode secrets. The harness never prints `VIRTAX_API_KEY` or a session token.
 
@@ -71,22 +82,23 @@ The harness talks only to the configured virtax API. Dataset generation is local
 Always dry-run first. Dry-run creates nothing and does not open a virtax connection:
 
 ```bash
-./target/release/memshard-killtest dry-run --forks 6 --dataset-gib 2 --memory-gib 6
+./target/release/memshard-killtest dry-run --forks 6 --dataset-gib 2.5 --memory-gib 4 --load-secs 60
 ```
 
-Real run (hard stop at 3 hours):
+Recommended real run on a 32 GiB single-node cluster (hard stop at 3 hours):
 
 ```bash
 export VIRTAX_API=https://api.example
 export VIRTAX_API_KEY=...   # never echo this
 ./target/release/memshard-killtest run \
   --forks 6 \
-  --dataset-gib 2 \
-  --memory-gib 6 \
+  --dataset-gib 2.5 \
+  --memory-gib 4 \
+  --load-secs 60 \
   --guest-bin ./target/release/memshard-guest
 ```
 
-Useful flags: `--try-eight`, `--forks 8`, `--deadline-secs 10800`, `--results-dir results`, `--run-id <id>`.
+Useful flags: `--try-eight`, `--forks 8`, `--deadline-secs 10800`, `--results-dir results`, `--run-id <id>`, `--dirty-fraction-limit 0.15`, `--ram-ratio-limit 2.0`.
 
 Cleanup a leftover run (lists first, then deletes only that run id):
 
@@ -102,7 +114,7 @@ See [RUNBOOK.md](RUNBOOK.md) for the numbered operator procedure and [AUDIT.md](
 | Dataset | Typical shape |
 | --- | --- |
 | 0.05 GiB smoke | Minutes, if the cluster is healthy |
-| 2 GiB default | Often well under 3 hours; index build dominates |
+| 2.5 GiB default | Often well under 3 hours; index build dominates |
 | 4 GiB max | Still bounded by `--deadline-secs` (max 10800) |
 
 If the deadline hits, the run stops, cleanup runs, and the verdict is not PASS.
@@ -114,7 +126,7 @@ If the deadline hits, the run stops, cleanup runs, and the verdict is not PASS.
 - Exit code `1`: harness error
 - Exit code `130`: interrupted; cleanup attempted
 
-Read the table first. A FAIL on RAM ratio or dirty pages means copy-on-write sharing is not good enough. A FAIL on isolation after per-tenant networks means tenant machines can still reach something they should not.
+Read the table first. Confirm loaded index RSS is multi-GiB for the default dataset. A FAIL on RAM ratio or dirty-page **delta** means copy-on-write sharing is not good enough. Absolute Private_Dirty is labelled pre-fork heap info: those pages can stay dirty inside the guest even when the host still shares them. A FAIL on isolation after per-tenant networks means tenant machines can still reach something they should not.
 
 ## SDK calls used
 
@@ -127,27 +139,26 @@ All of these are official `virtax` 0.1.29 APIs:
 | Host RAM | `Client::nodes` (`Worker.memory_in_use`, `memory_given`), `Client::totals` |
 | Host services | `Client::host_services().list` |
 | Network | `Client::networks().create().name().label()` |
-| Boot disk | `Client::disks().from_image().name().label().wait()` |
-| Disk copy | `PointHandle::boot_disk`, `DiskHandle::copy().name().label().wait()`, `DiskHandle::update` |
-| Loader / cold / canary | `Machines::create_oci(...).command(["sleep","infinity"]).net(Net::new("eth0", net).egress(...)).wait()` |
+| Boot disk | `Client::disks().from_image().name().label().wait()`, then `DiskHandle::grow` for loader and cold disks |
+| Disk copy | `DiskHandle::copy().name().label().wait()` |
+| Loader / cold / canary | `Machines::create_oci(...).command(["sleep","infinity"]).args([]).net(Net::new("eth0", net).egress(...)).wait()` |
 | Point | `MachineHandle::capture().name().label().wait()` |
 | Fork | `Machines::create_from_point(point, boot).net(...egress(Egress::Nothing)).wait()` |
 | Guest files / exec | `MachineHandle::fs().write`, `MachineHandle::exec` |
-| Stop / remove | `MachineHandle::stop().force().wait()`, `MachineHandle::remove().disks(RemoveDisks::All)` |
+| Stop / remove | `MachineHandle::stop().force().wait()`, `MachineHandle::remove()` |
 | Point / disk / network remove | `PointHandle::remove`, `DiskHandle::remove`, `NetworkHandle::remove` |
 
 Hibernate is not required for this kill-test. The Point is captured from a running loader.
 
 ## What this environment could not verify
 
-This harness was built and unit-tested **without a live virtax cluster**. The following are unverified until you run it on Boxd:
+This v3 harness was built and unit-tested **without a second live cluster run**. The following stay unverified until you run it:
 
-- Real Point capture, copy-on-write RAM sharing, and fork startup times
-- Worker `memory_in_use` deltas on your hosts
-- Guest `smaps_rollup` after a multi-GB Tantivy RAM index
+- Real Point capture, copy-on-write RAM sharing, and fork startup times at a 2.5 GiB dataset
+- Peak worker `memory_in_use` during a 60 s concurrent load
+- Guest `smaps_rollup` deltas after that load
 - Isolation probe results against your networks, host services, and node addresses
-- Whether your cluster can place 6–8 machines of the chosen size
-- Image pull of Debian slim by your workers
+- Whether a 32 GiB worker reports at least 29 GiB free for the printed peak
 
 Unit tests cover parsing, thresholds, report rendering, run-id delete guards, dry-run with zero mutating calls, and source-level audit checks.
 
@@ -156,5 +167,6 @@ Unit tests cover parsing, thresholds, report rendering, run-id delete guards, dr
 - Never patches virtax, never edits `cluster.toml`, never runs the installer.
 - Never touches machines it did not create.
 - Every created machine, disk, point, and network carries `memshard.run=<run-id>` and a `ms-<run-id>-` name prefix.
-- Deletes are refused unless both the label and the prefix match.
+- Deletes and disk grows are refused unless both the label and the prefix match.
 - Cleanup runs on success, error, panic (drop guard), SIGINT/SIGTERM, and `cleanup --run-id`.
+- Dry-run constructs no live client and makes no cluster calls.

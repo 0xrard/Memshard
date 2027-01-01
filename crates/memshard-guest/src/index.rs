@@ -11,7 +11,7 @@ use tantivy::collector::TopDocs;
 use tantivy::directory::RamDirectory;
 use tantivy::query::QueryParser;
 use tantivy::schema::{Schema, Value, STORED, TEXT};
-use tantivy::{doc, Directory, Index, IndexWriter, ReloadPolicy, TantivyDocument};
+use tantivy::{doc, Directory, Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument};
 
 #[derive(Debug, Deserialize)]
 struct Record {
@@ -81,23 +81,57 @@ pub fn load_into_ram(dir: &Path) -> Result<Index> {
         let bytes = std::fs::read(entry.path())?;
         ram.atomic_write(Path::new(&name), &bytes)
             .with_context(|| format!("copy {} into RAM", entry.path().display()))?;
+        drop(bytes);
+        // Read the RAM copy back so those anonymous pages are resident.
+        let copied = ram
+            .open_read(Path::new(&name))
+            .with_context(|| format!("open RAM copy of {}", name_str))?;
+        let resident = copied
+            .read_bytes()
+            .with_context(|| format!("read RAM copy of {}", name_str))?;
+        let _touch: u8 = resident
+            .as_slice()
+            .iter()
+            .fold(0, |acc, b| acc.wrapping_add(*b));
     }
-    Index::open(ram).context("open RAM index")
+    let index = Index::open(ram).context("open RAM index")?;
+    warm_index(&index)?;
+    Ok(index)
+}
+
+fn warm_index(index: &Index) -> Result<()> {
+    for term in ["alpha", "bravo", "tenant", "search", "invoice", "region"] {
+        let _ = search(index, term, 10)?;
+    }
+    Ok(())
 }
 
 pub fn open_disk(dir: &Path) -> Result<Index> {
     Index::open_in_dir(dir).with_context(|| format!("open index {}", dir.display()))
 }
 
-pub fn search(index: &Index, query: &str, limit: usize) -> Result<usize> {
-    let schema = index.schema();
-    let title = schema.get_field("title").unwrap();
-    let body = schema.get_field("body").unwrap();
-    let reader = index
+pub fn open_reader(index: &Index) -> Result<IndexReader> {
+    index
         .reader_builder()
         .reload_policy(ReloadPolicy::Manual)
         .try_into()
-        .context("index reader")?;
+        .context("index reader")
+}
+
+pub fn search(index: &Index, query: &str, limit: usize) -> Result<usize> {
+    let reader = open_reader(index)?;
+    search_with(&reader, index, query, limit)
+}
+
+pub fn search_with(
+    reader: &IndexReader,
+    index: &Index,
+    query: &str,
+    limit: usize,
+) -> Result<usize> {
+    let schema = index.schema();
+    let title = schema.get_field("title").unwrap();
+    let body = schema.get_field("body").unwrap();
     let searcher = reader.searcher();
     let parser = QueryParser::for_index(index, vec![title, body]);
     let query = parser.parse_query(query).context("parse query")?;

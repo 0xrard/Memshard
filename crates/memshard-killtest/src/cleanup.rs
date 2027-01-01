@@ -294,6 +294,7 @@ mod tests {
                 id: "d-ours".into(),
                 name: "ms-testrun1-boot".into(),
                 labels: labels("testrun1"),
+                size_bytes: 1,
             });
             fake.networks.lock().unwrap().push(NetworkInfo {
                 id: "n-ours".into(),
@@ -342,6 +343,14 @@ mod tests {
             _image: &str,
             _run_id: &str,
             _role: &str,
+        ) -> anyhow::Result<DiskInfo> {
+            anyhow::bail!("unused")
+        }
+        async fn grow_disk(
+            &self,
+            _id: &str,
+            _size_bytes: u64,
+            _run_id: &str,
         ) -> anyhow::Result<DiskInfo> {
             anyhow::bail!("unused")
         }

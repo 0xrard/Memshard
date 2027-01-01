@@ -51,6 +51,7 @@ pub struct DiskInfo {
     pub id: String,
     pub name: String,
     pub labels: BTreeMap<String, String>,
+    pub size_bytes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -93,6 +94,7 @@ pub trait ClusterApi: Send + Sync {
         run_id: &str,
         role: &str,
     ) -> Result<DiskInfo>;
+    async fn grow_disk(&self, id: &str, size_bytes: u64, run_id: &str) -> Result<DiskInfo>;
     async fn copy_disk(
         &self,
         source: &str,
@@ -201,6 +203,10 @@ impl ClusterApi for DryRunCluster {
         _role: &str,
     ) -> Result<DiskInfo> {
         self.refuse_mutation(&format!("create_boot_disk {name}"))?;
+        unreachable!()
+    }
+    async fn grow_disk(&self, id: &str, size_bytes: u64, _run_id: &str) -> Result<DiskInfo> {
+        self.refuse_mutation(&format!("grow_disk {id} {size_bytes}"))?;
         unreachable!()
     }
     async fn copy_disk(

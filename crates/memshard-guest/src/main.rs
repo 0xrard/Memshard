@@ -53,12 +53,15 @@ enum Command {
         #[arg(long)]
         ram: bool,
     },
-    /// Run a fixed read-only query workload against a local server.
+    /// Run a read-only query workload against a local server.
     Workload {
         #[arg(long, default_value = "127.0.0.1:18080")]
         addr: String,
         #[arg(long, default_value_t = 40)]
         queries: u32,
+        /// Keep querying for this many seconds. Overrides `--queries` when set.
+        #[arg(long)]
+        duration_secs: Option<u64>,
     },
     /// Time a cold load: open the on-disk index and run the first query.
     ColdQuery {
@@ -99,13 +102,17 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Serve { dir, listen, ram } => serve::serve(&dir, &listen, ram),
-        Command::Workload { addr, queries } => {
-            let started = Instant::now();
-            let hits = serve::run_workload(&addr, queries)?;
-            println!(
-                "workload_queries={queries} hits={hits} workload_ms={}",
-                started.elapsed().as_millis()
-            );
+        Command::Workload {
+            addr,
+            queries,
+            duration_secs,
+        } => {
+            let report = if let Some(secs) = duration_secs {
+                serve::run_workload_for(&addr, None, Some(secs))?
+            } else {
+                serve::run_workload(&addr, queries)?
+            };
+            println!("{}", serde_json::to_string(&report)?);
             Ok(())
         }
         Command::ColdQuery { dir } => {

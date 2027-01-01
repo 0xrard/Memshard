@@ -17,22 +17,26 @@ pub fn serve(dir: &Path, listen: &str, ram: bool) -> Result<()> {
     } else {
         index::open_disk(dir)?
     };
-    // Warm the reader so the first tenant query is not a cold open.
-    let _ = index::search(&index, "alpha", 10)?;
+    // Keep one reader for the life of the server so read-only queries do not
+    // rebuild Tantivy state on every request.
+    let reader = index::open_reader(&index)?;
+    let _ = index::search_with(&reader, &index, "alpha", 10)?;
     let index = Arc::new(index);
+    let reader = Arc::new(reader);
     let listener = TcpListener::bind(listen).with_context(|| format!("bind {listen}"))?;
     eprintln!("memshard-guest serving on {listen}");
     for stream in listener.incoming() {
         let stream = stream?;
         let index = Arc::clone(&index);
+        let reader = Arc::clone(&reader);
         std::thread::spawn(move || {
-            let _ = handle(stream, &index);
+            let _ = handle(stream, &reader, &index);
         });
     }
     Ok(())
 }
 
-fn handle(mut stream: TcpStream, index: &Index) -> Result<()> {
+fn handle(mut stream: TcpStream, index_reader: &tantivy::IndexReader, index: &Index) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -47,7 +51,7 @@ fn handle(mut stream: TcpStream, index: &Index) -> Result<()> {
         }
     }
     let path = request_line.split_whitespace().nth(1).unwrap_or("/");
-    let (status, body) = route(path, index);
+    let (status, body) = route(path, index_reader, index);
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -56,7 +60,7 @@ fn handle(mut stream: TcpStream, index: &Index) -> Result<()> {
     Ok(())
 }
 
-fn route(path: &str, index: &Index) -> (&'static str, String) {
+fn route(path: &str, reader: &tantivy::IndexReader, index: &Index) -> (&'static str, String) {
     if path.starts_with("/health") {
         return ("200 OK", "{\"ok\":true}".into());
     }
@@ -65,7 +69,7 @@ fn route(path: &str, index: &Index) -> (&'static str, String) {
         let n = query_param(path, "n")
             .and_then(|v| v.parse().ok())
             .unwrap_or(10);
-        return match index::search(index, &q, n) {
+        return match index::search_with(reader, index, &q, n) {
             Ok(hits) => ("200 OK", format!("{{\"hits\":{hits}}}")),
             Err(err) => (
                 "500 Internal Server Error",
@@ -87,12 +91,48 @@ fn query_param(path: &str, key: &str) -> Option<String> {
     None
 }
 
-pub fn run_workload(addr: &str, queries: u32) -> Result<u64> {
+#[derive(Debug, serde::Serialize)]
+pub struct WorkloadReport {
+    pub queries: u64,
+    pub hits: u64,
+    pub duration_ms: u64,
+    pub p50_us: u64,
+    pub p99_us: u64,
+}
+
+pub fn run_workload(addr: &str, queries: u32) -> Result<WorkloadReport> {
+    run_workload_for(addr, Some(queries), None)
+}
+
+pub fn run_workload_for(
+    addr: &str,
+    queries: Option<u32>,
+    duration_secs: Option<u64>,
+) -> Result<WorkloadReport> {
     let terms = ["alpha", "bravo", "tenant", "search", "invoice", "region"];
+    let started = std::time::Instant::now();
+    let deadline = duration_secs.map(|s| started + std::time::Duration::from_secs(s));
     let mut hits = 0_u64;
-    for i in 0..queries {
+    let mut latencies = Vec::new();
+    let mut i = 0_u32;
+    loop {
+        if let Some(limit) = queries {
+            if i >= limit {
+                break;
+            }
+        }
+        if let Some(end) = deadline {
+            if std::time::Instant::now() >= end && !latencies.is_empty() {
+                break;
+            }
+        }
+        if queries.is_none() && duration_secs.is_none() {
+            break;
+        }
         let q = terms[i as usize % terms.len()];
+        let q_started = std::time::Instant::now();
         let body = http_get(addr, &format!("/query?q={q}&n=10"))?;
+        latencies.push(q_started.elapsed().as_micros() as u64);
         if let Some(n) = body
             .split("\"hits\":")
             .nth(1)
@@ -101,8 +141,27 @@ pub fn run_workload(addr: &str, queries: u32) -> Result<u64> {
         {
             hits += n;
         }
+        i = i.saturating_add(1);
+        if queries.is_none() && deadline.is_none() {
+            break;
+        }
     }
-    Ok(hits)
+    latencies.sort_unstable();
+    Ok(WorkloadReport {
+        queries: latencies.len() as u64,
+        hits,
+        duration_ms: started.elapsed().as_millis() as u64,
+        p50_us: percentile(&latencies, 50),
+        p99_us: percentile(&latencies, 99),
+    })
+}
+
+fn percentile(sorted: &[u64], pct: u64) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let idx = ((sorted.len() as u64 - 1) * pct / 100) as usize;
+    sorted[idx]
 }
 
 fn http_get(addr: &str, path: &str) -> Result<String> {

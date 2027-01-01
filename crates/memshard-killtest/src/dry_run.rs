@@ -11,6 +11,11 @@ use crate::plan;
 /// Print the plan. Creates nothing and opens no virtax connection.
 pub fn print_plan(config: &RunConfig) -> Result<()> {
     print!("{}", plan::render(config));
+    print!("{}", crate::config::render_phase_peaks(config));
+    println!(
+        "expected peak memory: {} bytes",
+        crate::config::expected_peak_bytes(config)
+    );
     Ok(())
 }
 
@@ -52,8 +57,8 @@ mod tests {
                 dry_run: true,
                 forks: 6,
                 try_eight: false,
-                dataset_gib: 2.0,
-                memory_gib: 6,
+                dataset_gib: 2.5,
+                memory_gib: 4,
                 cpus: 2,
                 image: DEFAULT_IMAGE.into(),
                 guest_bin: Some(PathBuf::from("/tmp/memshard-guest")),
@@ -64,6 +69,7 @@ mod tests {
                 dirty_fraction_limit: 0.15,
                 speedup_min: 5.0,
                 startup_limit_ms: 1000,
+                load_secs: 60,
             },
             true,
         )

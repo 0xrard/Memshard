@@ -30,7 +30,9 @@ The virtax SDK itself opens a gRPC connection to the configured API. That is the
 | Production source contains no `cluster.toml`, `virtax-install`, `virtax_install`, or `vx cluster` | `crates/memshard-killtest/tests/audit_source.rs` (`code_never_touches_cluster_config_or_installer`) |
 | Cluster interaction is only the typed SDK in `live.rs` | `crates/memshard-killtest/src/live.rs` |
 | Host services and nodes are listed, never changed | `LiveCluster::host_services`, `LiveCluster::nodes` |
-| Before any create, worker free memory is read and the run is refused if it is below the expected peak plus margin | `run.rs` (`require_free_capacity`), `config.rs` (`expected_peak_bytes`, `worker_free_bytes`) |
+| Before any create, and again before each sequential phase, worker free memory is read and the run is refused if it is below that phase's remaining allocation plus the host reserve | `run.rs` (`require_free_capacity`), `config.rs` (`phase_peaks`, `expected_peak_bytes`, `phase_free_needed`, `worker_free_bytes`) |
+
+The capacity check counts only the current sequential phase. Cold load is deleted before forks start. The printed expected peak is the largest phase (6 forks of 4 GiB plus 3 GiB isolation extras = 27 GiB) plus a 2 GiB host reserve.
 
 ## 3. Run id on every created resource; deletes are guarded
 
@@ -43,7 +45,7 @@ The virtax SDK itself opens a gRPC connection to the configured API. That is the
 | Creates attach both labels and then re-check the returned resource | `live.rs` (`LiveCluster::labels`, `confirm_created` after every create / capture / copy) |
 | Fork boot disks are copied with name and labels at create time | `live.rs` (`point_boot_disk` uses `copy_disk`, not unlabeled `PointHandle::boot_disk`) |
 | Ownership requires **both** label and name prefix | `ownership.rs` (`belongs_to_run`, `assert_owned`) |
-| Every stop/remove path calls `assert_owned` before the SDK delete | `live.rs` (`stop_machine`, `remove_machine`, `remove_point`, `remove_disk`, `remove_network`); source test `live_deletes_are_guarded_by_assert_owned` |
+| Every stop/remove/grow path calls `assert_owned` before the SDK change | `live.rs` (`stop_machine`, `remove_machine`, `remove_point`, `remove_disk`, `remove_network`, `grow_disk`); source test `live_deletes_are_guarded_by_assert_owned` |
 | Guest writes and execs also require an owned machine | `live.rs` (`write_file`, `exec`, `require_owned_machine`) |
 | Machine remove leaves disks; disk deletes go through guarded `remove_disk` | `live.rs` (`remove_machine` does not pass `RemoveDisks::All`) |
 | List-for-cleanup filters again with `belongs_to_run` | `cleanup.rs` (`list_owned`) |
@@ -91,3 +93,6 @@ Production dry-run does not construct `LiveCluster`. `execute` still builds a `D
 | --- | --- |
 | Failed isolation probe is `Unknown`; any `Unknown` fails the isolation check | `run.rs` (`probe`, `parse_probe`), `thresholds.rs` (`Reachability::Unknown`, `isolation_check`); test `isolation_fails_if_any_probe_is_unknown` |
 | Host-service probe target keeps an existing port and otherwise uses port 80 | `run.rs` (`host_service_target`); tests `host_service_target_keeps_an_existing_port`, `host_service_target_adds_port_80_when_missing` |
+| OCI create sets `sleep infinity` and clears image args so Debian `CMD ["bash"]` cannot become `sleep infinity bash` | `live.rs` (`create_machine`); source test `live_deletes_are_guarded_by_assert_owned` |
+| Loader and cold boot disks are grown only after an ownership check, so a 2–3 GiB dataset fits | `live.rs` (`grow_disk`), `run.rs`, `config.rs` (`boot_disk_bytes`) |
+| Dirty-page gate uses the post-query minus post-start `Private_Dirty` delta | `run.rs`, `thresholds.rs` (`dirty_check`); test `dirty_delta_ignores_pre_fork_heap` |

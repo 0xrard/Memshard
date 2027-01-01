@@ -228,6 +228,36 @@ impl ClusterApi for LiveCluster {
             id: disk.id.to_string(),
             name: disk.name,
             labels: disk.labels,
+            size_bytes: disk.size.get(),
+        };
+        confirm_created(
+            ResourceKind::Disk,
+            &info.id,
+            &info.name,
+            &info.labels,
+            run_id,
+        )?;
+        Ok(info)
+    }
+
+    async fn grow_disk(&self, id: &str, size_bytes: u64, run_id: &str) -> Result<DiskInfo> {
+        let disk = self.get_disk(id).await?;
+        assert_owned(ResourceKind::Disk, id, &disk.name, &disk.labels, run_id)
+            .map_err(anyhow::Error::msg)?;
+        if disk.size_bytes >= size_bytes {
+            return Ok(disk);
+        }
+        let grown = sdk_wait(
+            "grow disk",
+            DISK_WAIT,
+            self.client.disk(id).grow(Bytes::new(size_bytes)),
+        )
+        .await??;
+        let info = DiskInfo {
+            id: grown.id.to_string(),
+            name: grown.name,
+            labels: grown.labels,
+            size_bytes: grown.size.get(),
         };
         confirm_created(
             ResourceKind::Disk,
@@ -256,6 +286,7 @@ impl ClusterApi for LiveCluster {
             id: disk.id.to_string(),
             name: disk.name,
             labels: disk.labels,
+            size_bytes: disk.size.get(),
         };
         confirm_created(
             ResourceKind::Disk,
@@ -301,6 +332,9 @@ impl ClusterApi for LiveCluster {
                 .create_oci(spec.boot_disk.as_str(), size)
                 .name(&spec.name)
                 .command(["sleep", "infinity"])
+                // debian:bookworm-slim CMD is ["bash"]. command() replaces the
+                // program but leaves image args unless args() overrides them.
+                .args(std::iter::empty::<&str>())
                 .net(net);
             for (k, v) in Self::labels(run_id, &spec.role) {
                 builder = builder.label(k, v);
@@ -399,6 +433,7 @@ impl ClusterApi for LiveCluster {
             id: disk.id.to_string(),
             name: disk.name,
             labels: disk.labels,
+            size_bytes: disk.size.get(),
         })
     }
 
@@ -457,6 +492,7 @@ impl ClusterApi for LiveCluster {
                 id: d.id.to_string(),
                 name: d.name,
                 labels: d.labels,
+                size_bytes: d.size.get(),
             })
             .collect())
     }

@@ -136,6 +136,7 @@ fn live_deletes_are_guarded_by_assert_owned() {
         "remove_point",
         "remove_disk",
         "remove_network",
+        "grow_disk",
     ] {
         let start = src
             .find(&format!("async fn {name}"))
@@ -149,6 +150,10 @@ fn live_deletes_are_guarded_by_assert_owned() {
     assert!(
         !src.contains("RemoveDisks::All"),
         "machine remove must not delete disks except through guarded remove_disk"
+    );
+    assert!(
+        src.contains(".command([\"sleep\", \"infinity\"])") && src.contains(".args("),
+        "OCI create must set sleep infinity and clear image args"
     );
 }
 

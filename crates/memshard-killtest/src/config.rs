@@ -11,20 +11,38 @@ pub const NAME_PREFIX: &str = "ms-";
 pub const DEFAULT_FORKS: u8 = 6;
 pub const MAX_FORKS: u8 = 8;
 pub const MIN_FORKS: u8 = 2;
-pub const DEFAULT_DATASET_GIB: f64 = 2.0;
+pub const DEFAULT_DATASET_GIB: f64 = 2.5;
 pub const MIN_DATASET_GIB: f64 = 0.05;
 pub const MAX_DATASET_GIB: f64 = 4.0;
-pub const DEFAULT_MEMORY_GIB: u64 = 6;
+pub const DEFAULT_MEMORY_GIB: u64 = 4;
 pub const DEFAULT_CPUS: u32 = 2;
 pub const DEFAULT_DEADLINE_SECS: u64 = 3 * 60 * 60;
+pub const DEFAULT_LOAD_SECS: u64 = 60;
+pub const MAX_LOAD_SECS: u64 = 600;
 pub const DEFAULT_IMAGE: &str = "docker.io/library/debian:bookworm-slim";
 pub const GUEST_BIN_IN_GUEST: &str = "/usr/local/bin/memshard-guest";
 pub const GUEST_DATA_DIR: &str = "/var/lib/memshard";
 pub const QUERY_PORT: u16 = 18080;
 /// Extra machines created during isolation: one canary and two same-network peers.
 pub const ISOLATION_EXTRA_GIB: u64 = 3;
-/// Capacity margin over the allocated peak, as a percent.
-pub const CAPACITY_MARGIN_PERCENT: u64 = 20;
+/// Host reserve required on top of the current phase's allocated peak.
+pub const CAPACITY_HOST_RESERVE_GIB: u64 = 2;
+/// Datasets of at least this size must show a multi-GiB loaded index RSS.
+pub const LARGE_DATASET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const MIN_LOADED_RSS_BYTES: u64 = 1024 * 1024 * 1024;
+/// virtax image disks start at the image size (often about 1 GiB). A 2–3 GiB
+/// dataset plus Tantivy segments needs a grown boot disk.
+pub const MIN_BOOT_DISK_GIB: u64 = 8;
+
+/// Boot disk size for the loader and the cold-load machine.
+pub fn boot_disk_bytes(dataset_bytes: u64) -> u64 {
+    let gib = 1024 * 1024 * 1024;
+    let raw = dataset_bytes
+        .saturating_mul(3)
+        .saturating_add(4 * gib)
+        .max(MIN_BOOT_DISK_GIB.saturating_mul(gib));
+    raw.div_ceil(gib).saturating_mul(gib)
+}
 
 #[derive(Parser, Debug, Clone)]
 #[command(
@@ -108,6 +126,9 @@ pub struct RunFlags {
     /// Fork startup PASS limit in milliseconds.
     #[arg(long, default_value_t = 1000)]
     pub startup_limit_ms: u64,
+    /// Concurrent query load duration in seconds. Default 60.
+    #[arg(long, default_value_t = DEFAULT_LOAD_SECS)]
+    pub load_secs: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -127,6 +148,7 @@ pub struct RunConfig {
     pub dirty_fraction_limit: f64,
     pub speedup_min: f64,
     pub startup_limit_ms: u64,
+    pub load_secs: u64,
 }
 
 impl RunConfig {
@@ -155,6 +177,9 @@ impl RunConfig {
         if flags.deadline_secs == 0 || flags.deadline_secs > DEFAULT_DEADLINE_SECS {
             bail!("--deadline-secs must be between 1 and {DEFAULT_DEADLINE_SECS} (3 hours)");
         }
+        if flags.load_secs == 0 || flags.load_secs > MAX_LOAD_SECS {
+            bail!("--load-secs must be between 1 and {MAX_LOAD_SECS}");
+        }
         let guest_bin = resolve_guest_bin(flags.guest_bin)?;
         let run_id = match flags.run_id {
             Some(id) => validate_run_id(&id)?,
@@ -176,6 +201,7 @@ impl RunConfig {
             dirty_fraction_limit: flags.dirty_fraction_limit,
             speedup_min: flags.speedup_min,
             startup_limit_ms: flags.startup_limit_ms,
+            load_secs: flags.load_secs,
         })
     }
 
@@ -234,12 +260,93 @@ pub fn name_prefix(run_id: &str) -> String {
     format!("{NAME_PREFIX}{run_id}-")
 }
 
-/// Allocated peak: loader + cold VM + N forks, plus isolation extras, plus margin.
-pub fn expected_peak_bytes(config: &RunConfig) -> u64 {
+/// One sequential phase and the memory it allocates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhasePeak {
+    pub name: &'static str,
+    pub allocated_bytes: u64,
+}
+
+/// Sequential phases. Cold load finishes and is deleted before forks start,
+/// so the peak is the largest single phase, not the sum of every machine.
+pub fn phase_peaks(config: &RunConfig) -> Vec<PhasePeak> {
     let gib = 1024 * 1024 * 1024;
-    let machines = config.memory_gib * (2 + u64::from(config.forks)) + ISOLATION_EXTRA_GIB;
-    let base = machines.saturating_mul(gib);
-    base.saturating_add(base.saturating_mul(CAPACITY_MARGIN_PERCENT) / 100)
+    let machine = config.memory_gib.saturating_mul(gib);
+    let forks = machine.saturating_mul(u64::from(config.forks));
+    vec![
+        PhasePeak {
+            name: "loader",
+            allocated_bytes: machine,
+        },
+        PhasePeak {
+            name: "loader+cold",
+            allocated_bytes: machine.saturating_mul(2),
+        },
+        PhasePeak {
+            name: "forks",
+            allocated_bytes: forks,
+        },
+        PhasePeak {
+            name: "forks+isolation",
+            allocated_bytes: forks.saturating_add(ISOLATION_EXTRA_GIB.saturating_mul(gib)),
+        },
+    ]
+}
+
+/// Largest sequential-phase allocation, plus a host reserve.
+pub fn expected_peak_bytes(config: &RunConfig) -> u64 {
+    phase_allocated_bytes(config, "forks+isolation").saturating_add(host_reserve_bytes())
+}
+
+pub fn host_reserve_bytes() -> u64 {
+    CAPACITY_HOST_RESERVE_GIB.saturating_mul(1024 * 1024 * 1024)
+}
+
+pub fn phase_allocated_bytes(config: &RunConfig, phase: &str) -> u64 {
+    phase_peaks(config)
+        .into_iter()
+        .find(|p| p.name == phase)
+        .map(|p| p.allocated_bytes)
+        .unwrap_or_else(|| {
+            phase_peaks(config)
+                .into_iter()
+                .map(|p| p.allocated_bytes)
+                .max()
+                .unwrap_or(0)
+        })
+}
+
+/// Free memory required before a phase starts.
+/// Later phases ask only for the machines that phase still has to allocate,
+/// because earlier machines from that phase are already counted in free memory.
+pub fn phase_free_needed(config: &RunConfig, phase: &str) -> u64 {
+    let gib = 1024 * 1024 * 1024;
+    match phase {
+        "start" => expected_peak_bytes(config),
+        "loader" => phase_allocated_bytes(config, "loader").saturating_add(host_reserve_bytes()),
+        "cold" => phase_allocated_bytes(config, "loader").saturating_add(host_reserve_bytes()),
+        "forks" => phase_allocated_bytes(config, "forks").saturating_add(host_reserve_bytes()),
+        "isolation" => ISOLATION_EXTRA_GIB
+            .saturating_mul(gib)
+            .saturating_add(host_reserve_bytes()),
+        _ => expected_peak_bytes(config),
+    }
+}
+
+pub fn render_phase_peaks(config: &RunConfig) -> String {
+    let mut out = String::from("sequential phase peaks (allocated guest memory):\n");
+    for phase in phase_peaks(config) {
+        out.push_str(&format!(
+            "  {:<18} {} bytes\n",
+            phase.name, phase.allocated_bytes
+        ));
+    }
+    out.push_str(&format!(
+        "  expected peak with {} GiB host reserve: {} bytes\n",
+        CAPACITY_HOST_RESERVE_GIB,
+        expected_peak_bytes(config)
+    ));
+    out
 }
 
 /// Sum of worker free memory (`memory_total - memory_in_use`, or `memory_given`).
@@ -279,8 +386,8 @@ mod tests {
             dry_run: false,
             forks: 6,
             try_eight: false,
-            dataset_gib: 2.0,
-            memory_gib: 6,
+            dataset_gib: DEFAULT_DATASET_GIB,
+            memory_gib: DEFAULT_MEMORY_GIB,
             cpus: 2,
             image: DEFAULT_IMAGE.into(),
             guest_bin: Some(PathBuf::from("/tmp/memshard-guest")),
@@ -291,6 +398,7 @@ mod tests {
             dirty_fraction_limit: 0.15,
             speedup_min: 5.0,
             startup_limit_ms: 1000,
+            load_secs: DEFAULT_LOAD_SECS,
         }
     }
 
@@ -312,6 +420,8 @@ mod tests {
     fn accepts_defaults() {
         let cfg = RunConfig::from_flags(flags(), false).unwrap();
         assert_eq!(cfg.forks, 6);
+        assert_eq!(cfg.memory_gib, 4);
+        assert_eq!(cfg.load_secs, 60);
         assert_eq!(cfg.run_id, "testrun1");
         assert!(cfg.resource_name("loader").starts_with("ms-testrun1-"));
     }
@@ -324,12 +434,17 @@ mod tests {
     }
 
     #[test]
-    fn default_peak_includes_loader_cold_forks_and_margin() {
+    fn default_peak_is_the_largest_sequential_phase_plus_reserve() {
         let cfg = RunConfig::from_flags(flags(), false).unwrap();
         let gib = 1024 * 1024 * 1024;
-        // 6 GiB * (loader + cold + 6 forks) + 3 GiB isolation extras = 51 GiB, plus 20%.
-        let base = (6 * 8 + 3) * gib;
-        assert_eq!(expected_peak_bytes(&cfg), base + base / 5);
+        // 6 forks * 4 GiB + 3 GiB isolation extras = 27 GiB, plus 2 GiB host reserve.
+        assert_eq!(expected_peak_bytes(&cfg), (6 * 4 + 3 + 2) * gib);
+        let phases = phase_peaks(&cfg);
+        assert_eq!(phases[1].allocated_bytes, 8 * gib);
+        assert_eq!(phases[3].allocated_bytes, 27 * gib);
+        assert_eq!(phase_free_needed(&cfg, "isolation"), (3 + 2) * gib);
+        assert_eq!(phase_free_needed(&cfg, "start"), expected_peak_bytes(&cfg));
+        assert_eq!(boot_disk_bytes(cfg.dataset_bytes), 12 * gib);
     }
 
     #[test]

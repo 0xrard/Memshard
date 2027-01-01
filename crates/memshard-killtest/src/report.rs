@@ -14,6 +14,16 @@ pub struct Timings {
     pub cold_load_ms: u64,
     pub fork_startup_ms: Vec<u64>,
     pub fork_first_query_ms: Vec<u64>,
+    pub load_secs: u64,
+    pub load_latency: Vec<TenantLatency>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TenantLatency {
+    pub fork: String,
+    pub queries: u64,
+    pub p50_us: u64,
+    pub p99_us: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,6 +35,9 @@ pub struct MemoryReport {
     pub dirty: Vec<DirtySample>,
     pub worker_memory_in_use_before: u64,
     pub worker_memory_in_use_after: u64,
+    pub peak_worker_memory_in_use_during_load: u64,
+    pub load_memory_samples: Vec<u64>,
+    pub loaded_index_rss_kb: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,12 +82,42 @@ impl KillTestReport {
             "fork first query ms: {:?}\n",
             self.timings.fork_first_query_ms
         ));
+        out.push_str(&format!("concurrent load: {} s\n", self.timings.load_secs));
+        for lat in &self.timings.load_latency {
+            out.push_str(&format!(
+                "  {} queries={} p50={} us p99={} us\n",
+                lat.fork, lat.queries, lat.p50_us, lat.p99_us
+            ));
+        }
         out.push_str(&format!(
-            "RAM ratio: {:.3}x  ({} / {} bytes)\n",
+            "loaded index RSS: {} KiB\n",
+            self.memory.loaded_index_rss_kb
+        ));
+        out.push_str(&format!(
+            "RAM ratio: {:.3}x  (peak {} / {} bytes)\n",
             self.memory.ram_ratio,
             self.memory.host_ram_with_forks_bytes,
             self.memory.one_loaded_vm_bytes
         ));
+        out.push_str("\nDirty pages (delta gates PASS/FAIL; absolute is pre-fork heap info)\n");
+        for sample in &self.memory.dirty {
+            out.push_str(&format!(
+                "  {} delta={} KiB post-start={} post-query={} absolute={} KiB rss {}->{} anon-dirty {}->{} file-dirty {}->{} vmas {}->{}\n",
+                sample.fork,
+                sample.delta_private_dirty_kb,
+                sample.post_start_private_dirty_kb,
+                sample.post_query_private_dirty_kb,
+                sample.absolute_private_dirty_kb,
+                sample.post_start_rss_kb,
+                sample.post_query_rss_kb,
+                sample.post_start_anon_private_dirty_kb,
+                sample.post_query_anon_private_dirty_kb,
+                sample.post_start_file_private_dirty_kb,
+                sample.post_query_file_private_dirty_kb,
+                sample.post_start_vma_count,
+                sample.post_query_vma_count
+            ));
+        }
         out.push_str("\nIsolation\n");
         out.push_str(&format!(
             "{:<28} {:<18} {:<12} {}\n",
@@ -124,13 +167,36 @@ impl KillTestReport {
             "- Fork first query ms: {:?}\n",
             self.timings.fork_first_query_ms
         ));
+        out.push_str(&format!(
+            "- Concurrent load: {} s\n",
+            self.timings.load_secs
+        ));
+        for lat in &self.timings.load_latency {
+            out.push_str(&format!(
+                "- {} under load: queries={} p50={} us p99={} us\n",
+                lat.fork, lat.queries, lat.p50_us, lat.p99_us
+            ));
+        }
         out.push_str("\n## Memory\n\n");
         out.push_str(&format!(
-            "- One loaded VM: {} bytes\n- Host RAM with forks: {} bytes\n- Ratio: {:.3}x\n",
+            "- Loaded index RSS: {} KiB\n- One loaded VM: {} bytes\n- Peak host RAM during concurrent load: {} bytes\n- Ratio: {:.3}x\n",
+            self.memory.loaded_index_rss_kb,
             self.memory.one_loaded_vm_bytes,
             self.memory.host_ram_with_forks_bytes,
             self.memory.ram_ratio
         ));
+        out.push_str("\n### Dirty pages\n\n");
+        out.push_str("Delta is post-query minus post-start. Absolute Private_Dirty includes heap dirtied before the point and is info only.\n\n");
+        for sample in &self.memory.dirty {
+            out.push_str(&format!(
+                "- {}: delta {} KiB; post-start {}; post-query {}; absolute {} KiB\n",
+                sample.fork,
+                sample.delta_private_dirty_kb,
+                sample.post_start_private_dirty_kb,
+                sample.post_query_private_dirty_kb,
+                sample.absolute_private_dirty_kb
+            ));
+        }
         out.push_str(
             "\n## Isolation\n\n| Target | Class | Result | Note |\n| --- | --- | --- | --- |\n",
         );
@@ -185,6 +251,8 @@ mod tests {
                 cold_load_ms: 9000,
                 fork_startup_ms: vec![400, 420],
                 fork_first_query_ms: vec![30, 28],
+                load_secs: 60,
+                load_latency: vec![],
             },
             memory: MemoryReport {
                 one_loaded_vm_bytes: 100,
@@ -194,6 +262,9 @@ mod tests {
                 dirty: vec![],
                 worker_memory_in_use_before: 1,
                 worker_memory_in_use_after: 2,
+                peak_worker_memory_in_use_during_load: 2,
+                load_memory_samples: vec![2],
+                loaded_index_rss_kb: 50,
             },
             isolation: vec![],
             findings: vec!["same-network peers reachable".into()],

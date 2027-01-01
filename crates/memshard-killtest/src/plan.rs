@@ -1,6 +1,6 @@
 //! Human-readable plan used by `--dry-run`. Printing a plan creates nothing.
 
-use crate::config::RunConfig;
+use crate::config::{self, RunConfig};
 
 pub fn render(config: &RunConfig) -> String {
     let eight = if config.try_eight || config.forks >= 8 {
@@ -21,24 +21,28 @@ MemShard kill-test plan
   guest binary:        {guest}
   deadline:            {deadline} s (hard stop at 3 hours)
   results:             {results}/
-  RAM ratio limit:     {ram:.2}x one loaded VM
-  dirty fraction:      {dirty:.0}% of loaded RSS
+  RAM ratio limit:     {ram:.2}x one loaded VM (peak during concurrent load)
+  dirty fraction:      {dirty:.0}% of loaded RSS (Private_Dirty delta after queries)
   speedup minimum:     {speed:.1}x vs cold load
   startup limit:       {startup} ms
+  concurrent load:     {load} s from every tenant at once
+  expected peak:       {peak} bytes
 
+{phases}
 Steps
   1. Connect only to the configured virtax API (skipped on dry-run).
-  2. Create labelled networks, boot disk, loader machine.
-  3. Copy the guest binary in, generate the dataset, build a Tantivy RAM index, serve queries.
-  4. Measure cold load on a fresh machine: disk index open + first query.
-  5. Capture a point of the loaded loader, wait until ready, delete the loader.
-  6. Start {forks} forks, each on its own network, Egress::Nothing.
-  7. Time fork startup and first query; run the read-only workload; read smaps_rollup.
-  8. Read worker memory_in_use / memory_given and compute the RAM ratio.
-  9. Probe isolation: same-network peers, per-tenant peers, other machines, cluster nodes,
+  2. Check free worker memory against the largest sequential phase plus host reserve.
+  3. Create labelled networks, grow the loader boot disk so the dataset and index fit, start the loader. Command is sleep infinity with image args cleared.
+  4. Copy the guest binary in, generate the dataset, build a Tantivy RAM index, load it into process RAM, serve queries.
+  5. Measure cold load on a fresh machine with a similarly grown boot disk, then delete that machine before forks.
+  6. Capture a point of the loaded loader, wait until ready, delete the loader.
+  7. Start {forks} forks, each on its own network, Egress::Nothing. Capture smaps_rollup after start.
+  8. Fire the query workload from every tenant at once for {load} s; sample worker memory_in_use; gate RAM ratio on the peak.
+  9. Capture smaps_rollup again; gate dirty pages on the post-query minus post-start delta.
+ 10. Probe isolation: same-network peers, per-tenant peers, other machines, cluster nodes,
      host services, metadata, internet. Apply per-network isolation (virtax's setting).
- 10. Write stdout table plus results JSON/Markdown.
- 11. Clean up every resource carrying this run id.
+ 11. Write stdout table plus results JSON/Markdown.
+ 12. Clean up every resource carrying this run id.
 
 This plan creates nothing.
 ",
@@ -57,6 +61,9 @@ This plan creates nothing.
         dirty = config.dirty_fraction_limit * 100.0,
         speed = config.speedup_min,
         startup = config.startup_limit_ms,
+        load = config.load_secs,
+        peak = config::expected_peak_bytes(config),
+        phases = config::render_phase_peaks(config),
     )
 }
 
@@ -73,8 +80,8 @@ mod tests {
                 dry_run: true,
                 forks: 6,
                 try_eight: false,
-                dataset_gib: 2.0,
-                memory_gib: 6,
+                dataset_gib: 2.5,
+                memory_gib: 4,
                 cpus: 2,
                 image: DEFAULT_IMAGE.into(),
                 guest_bin: Some(PathBuf::from("/tmp/memshard-guest")),
@@ -85,6 +92,7 @@ mod tests {
                 dirty_fraction_limit: 0.15,
                 speedup_min: 5.0,
                 startup_limit_ms: 1000,
+                load_secs: 60,
             },
             true,
         )
@@ -93,5 +101,6 @@ mod tests {
         assert!(plan.contains("creates nothing"));
         assert!(plan.contains("testrun1"));
         assert!(plan.contains("Egress::Nothing"));
+        assert!(plan.contains("expected peak"));
     }
 }

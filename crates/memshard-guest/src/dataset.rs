@@ -61,9 +61,12 @@ pub fn generate(path: &Path, target_bytes: u64, seed: u64) -> Result<u64> {
     while written < target_bytes {
         let title = sentence(&mut state, 8);
         let body = sentence(&mut state, 48);
+        // Unique tokens keep Tantivy from collapsing a multi-GiB JSONL file
+        // into a tiny compressed index. The kill-test needs multi-GiB RSS.
+        let unique = unique_tokens(&mut state, 24);
         let tenant = id % 8;
         let line = format!(
-            "{{\"id\":{id},\"tenant\":{tenant},\"title\":\"{title}\",\"body\":\"{body}\"}}\n"
+            "{{\"id\":{id},\"tenant\":{tenant},\"title\":\"{title}\",\"body\":\"{body} {unique}\"}}\n"
         );
         out.write_all(line.as_bytes())?;
         written += line.len() as u64;
@@ -71,6 +74,15 @@ pub fn generate(path: &Path, target_bytes: u64, seed: u64) -> Result<u64> {
     }
     out.flush()?;
     Ok(written)
+}
+
+fn unique_tokens(state: &mut u64, count: usize) -> String {
+    let mut parts = Vec::with_capacity(count);
+    for _ in 0..count {
+        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        parts.push(format!("u{state:016x}"));
+    }
+    parts.join(" ")
 }
 
 fn sentence(state: &mut u64, words: usize) -> String {

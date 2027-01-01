@@ -5,7 +5,27 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DirtySample {
     pub fork: String,
-    pub private_dirty_kb: u64,
+    pub post_start_private_dirty_kb: u64,
+    pub post_query_private_dirty_kb: u64,
+    pub delta_private_dirty_kb: u64,
+    pub post_start_private_clean_kb: u64,
+    pub post_query_private_clean_kb: u64,
+    pub post_start_rss_kb: u64,
+    pub post_query_rss_kb: u64,
+    #[serde(default)]
+    pub post_start_anon_private_dirty_kb: u64,
+    #[serde(default)]
+    pub post_query_anon_private_dirty_kb: u64,
+    #[serde(default)]
+    pub post_start_file_private_dirty_kb: u64,
+    #[serde(default)]
+    pub post_query_file_private_dirty_kb: u64,
+    #[serde(default)]
+    pub post_start_vma_count: u64,
+    #[serde(default)]
+    pub post_query_vma_count: u64,
+    /// Absolute Private_Dirty after the workload. Includes heap dirtied before the point.
+    pub absolute_private_dirty_kb: u64,
     pub rss_kb: u64,
 }
 
@@ -35,19 +55,43 @@ pub fn dirty_check(samples: &[DirtySample], loaded_rss_kb: u64, limit_fraction: 
     let limit_kb = (loaded_rss_kb as f64 * limit_fraction) as u64;
     let worst = samples
         .iter()
-        .max_by_key(|s| s.private_dirty_kb)
+        .max_by_key(|s| s.delta_private_dirty_kb)
         .expect("non-empty");
-    let pass = samples.iter().all(|s| s.private_dirty_kb <= limit_kb);
+    let pass = samples.iter().all(|s| s.delta_private_dirty_kb <= limit_kb);
     Check {
         name: "read-only dirty pages".into(),
         pass,
         detail: format!(
-            "worst fork {} Private_Dirty={} KiB; limit={} KiB ({:.0}% of loaded RSS {} KiB)",
+            "worst fork {} Private_Dirty delta={} KiB (post-query {} - post-start {}); limit={} KiB ({:.0}% of loaded RSS {} KiB); absolute post-query Private_Dirty={} KiB is pre-fork heap plus query dirties, info only",
             worst.fork,
-            worst.private_dirty_kb,
+            worst.delta_private_dirty_kb,
+            worst.post_query_private_dirty_kb,
+            worst.post_start_private_dirty_kb,
             limit_kb,
             limit_fraction * 100.0,
-            loaded_rss_kb
+            loaded_rss_kb,
+            worst.absolute_private_dirty_kb
+        ),
+    }
+}
+
+pub fn loaded_rss_check(dataset_bytes: u64, loaded_rss_kb: u64) -> Check {
+    let loaded_bytes = loaded_rss_kb.saturating_mul(1024);
+    if dataset_bytes < crate::config::LARGE_DATASET_BYTES {
+        return Check {
+            name: "loaded index RSS".into(),
+            pass: loaded_rss_kb > 0,
+            detail: format!(
+                "loaded serve RSS {loaded_rss_kb} KiB; dataset {dataset_bytes} bytes is below the 2 GiB multi-GiB floor"
+            ),
+        };
+    }
+    Check {
+        name: "loaded index RSS".into(),
+        pass: loaded_bytes >= crate::config::MIN_LOADED_RSS_BYTES,
+        detail: format!(
+            "loaded serve RSS {loaded_bytes} bytes; need at least {} bytes for a dataset of {dataset_bytes} bytes",
+            crate::config::MIN_LOADED_RSS_BYTES
         ),
     }
 }
@@ -65,7 +109,7 @@ pub fn ram_ratio_check(total_fork_ram_bytes: u64, one_loaded_vm_bytes: u64, limi
         name: "host RAM with active forks".into(),
         pass: ratio <= limit,
         detail: format!(
-            "fork host RAM {total_fork_ram_bytes} B / one loaded VM {one_loaded_vm_bytes} B = {ratio:.3}x (limit {limit:.2}x)"
+            "peak host RAM during concurrent load {total_fork_ram_bytes} B / one loaded VM {one_loaded_vm_bytes} B = {ratio:.3}x (limit {limit:.2}x)"
         ),
     }
 }
@@ -185,17 +229,69 @@ mod tests {
         let samples = vec![
             DirtySample {
                 fork: "a".into(),
-                private_dirty_kb: 10,
+                post_start_private_dirty_kb: 80,
+                post_query_private_dirty_kb: 90,
+                delta_private_dirty_kb: 10,
+                post_start_private_clean_kb: 0,
+                post_query_private_clean_kb: 0,
+                post_start_rss_kb: 100,
+                post_query_rss_kb: 100,
+                post_start_anon_private_dirty_kb: 80,
+                post_query_anon_private_dirty_kb: 90,
+                post_start_file_private_dirty_kb: 0,
+                post_query_file_private_dirty_kb: 0,
+                post_start_vma_count: 4,
+                post_query_vma_count: 4,
+                absolute_private_dirty_kb: 90,
                 rss_kb: 100,
             },
             DirtySample {
                 fork: "b".into(),
-                private_dirty_kb: 40,
+                post_start_private_dirty_kb: 80,
+                post_query_private_dirty_kb: 120,
+                delta_private_dirty_kb: 40,
+                post_start_private_clean_kb: 0,
+                post_query_private_clean_kb: 0,
+                post_start_rss_kb: 100,
+                post_query_rss_kb: 100,
+                post_start_anon_private_dirty_kb: 80,
+                post_query_anon_private_dirty_kb: 120,
+                post_start_file_private_dirty_kb: 0,
+                post_query_file_private_dirty_kb: 0,
+                post_start_vma_count: 4,
+                post_query_vma_count: 4,
+                absolute_private_dirty_kb: 120,
                 rss_kb: 100,
             },
         ];
         let check = dirty_check(&samples, 100, 0.15);
         assert!(!check.pass);
+        assert!(check.detail.contains("delta=40"));
+    }
+
+    #[test]
+    fn dirty_delta_ignores_pre_fork_heap() {
+        let samples = vec![DirtySample {
+            fork: "a".into(),
+            post_start_private_dirty_kb: 150_000,
+            post_query_private_dirty_kb: 150_010,
+            delta_private_dirty_kb: 10,
+            post_start_private_clean_kb: 0,
+            post_query_private_clean_kb: 0,
+            post_start_rss_kb: 160_196,
+            post_query_rss_kb: 160_200,
+            post_start_anon_private_dirty_kb: 150_000,
+            post_query_anon_private_dirty_kb: 150_010,
+            post_start_file_private_dirty_kb: 0,
+            post_query_file_private_dirty_kb: 0,
+            post_start_vma_count: 8,
+            post_query_vma_count: 8,
+            absolute_private_dirty_kb: 150_010,
+            rss_kb: 160_200,
+        }];
+        let check = dirty_check(&samples, 160_196, 0.15);
+        assert!(check.pass);
+        assert!(check.detail.contains("info only"));
     }
 
     #[test]

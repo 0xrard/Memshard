@@ -1,5 +1,6 @@
 //! The live kill-test. Measures dirty pages, host RAM, timings and isolation.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -8,13 +9,13 @@ use serde::Deserialize;
 
 use crate::cleanup::{cleanup_run, CleanupGuard};
 use crate::cluster::{ClusterApi, CreateMachine};
-use crate::config::{RunConfig, GUEST_BIN_IN_GUEST, GUEST_DATA_DIR, QUERY_PORT};
+use crate::config::{self, RunConfig, GUEST_BIN_IN_GUEST, GUEST_DATA_DIR, QUERY_PORT};
 use crate::connect;
 use crate::live::LiveCluster;
-use crate::report::{KillTestReport, MemoryReport, Timings};
+use crate::report::{KillTestReport, MemoryReport, TenantLatency, Timings};
 use crate::thresholds::{
-    dirty_check, isolation_check, ram_ratio_check, speed_check, startup_check, DirtySample,
-    IsolationRow, Reachability,
+    dirty_check, isolation_check, loaded_rss_check, ram_ratio_check, speed_check, startup_check,
+    DirtySample, IsolationRow, Reachability,
 };
 use crate::verdict::Verdict;
 
@@ -27,6 +28,21 @@ struct ProbeJson {
 struct SmapsJson {
     rss_kb: u64,
     private_dirty_kb: u64,
+    #[serde(default)]
+    private_clean_kb: u64,
+    #[serde(default)]
+    anon_private_dirty_kb: u64,
+    #[serde(default)]
+    file_private_dirty_kb: u64,
+    #[serde(default)]
+    vma_count: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkloadJson {
+    queries: u64,
+    p50_us: u64,
+    p99_us: u64,
 }
 
 struct Deadline {
@@ -57,7 +73,7 @@ pub async fn run_live(config: RunConfig) -> Result<Verdict> {
     println!("run id: {}", config.run_id);
     let cluster = Arc::new(LiveCluster::connect().await?);
     let guard = CleanupGuard::new(config.run_id.clone(), cluster.clone());
-    let result = run_live_inner(cluster.as_ref(), &config).await;
+    let result = run_live_inner(cluster.clone(), &config).await;
     // Explicit cleanup on success and error. The drop guard covers panic and
     // a cancelled future (SIGINT/SIGTERM). Disarm only after cleanup succeeds
     // so Drop can retry if this pass fails.
@@ -83,7 +99,12 @@ pub async fn run_live(config: RunConfig) -> Result<Verdict> {
     }
 }
 
-async fn run_live_inner(cluster: &dyn ClusterApi, config: &RunConfig) -> Result<Verdict> {
+async fn run_live_inner(cluster: Arc<LiveCluster>, config: &RunConfig) -> Result<Verdict> {
+    let cluster_api: Arc<dyn ClusterApi> = cluster;
+    run_live_phases(cluster_api, config).await
+}
+
+async fn run_live_phases(cluster: Arc<dyn ClusterApi>, config: &RunConfig) -> Result<Verdict> {
     let deadline = Deadline::new(config.deadline_secs);
     if !config.guest_bin.exists() {
         bail!(
@@ -95,12 +116,14 @@ async fn run_live_inner(cluster: &dyn ClusterApi, config: &RunConfig) -> Result<
         .with_context(|| format!("read guest binary {}", config.guest_bin.display()))?;
 
     println!("cluster: {}", cluster.version().await?);
+    print!("{}", config::render_phase_peaks(config));
     let before_nodes = cluster.nodes().await?;
-    require_free_capacity(&before_nodes, config)?;
+    require_free_capacity(&before_nodes, config, "start")?;
     let before_used = sum_worker_in_use(&before_nodes);
     let before_totals = cluster.totals_memory_used().await.unwrap_or(0);
 
     deadline.check("prepare loader")?;
+    require_free_capacity(&cluster.nodes().await?, config, "loader")?;
     let loader_net = cluster
         .create_network(
             &config.resource_name("net-loader"),
@@ -114,6 +137,13 @@ async fn run_live_inner(cluster: &dyn ClusterApi, config: &RunConfig) -> Result<
             &config.image,
             &config.run_id,
             "loader",
+        )
+        .await?;
+    let loader_disk = cluster
+        .grow_disk(
+            &loader_disk.id,
+            config::boot_disk_bytes(config.dataset_bytes),
+            &config.run_id,
         )
         .await?;
     let loader = cluster
@@ -133,12 +163,29 @@ async fn run_live_inner(cluster: &dyn ClusterApi, config: &RunConfig) -> Result<
         )
         .await?;
 
-    install_guest(cluster, &loader.id, &guest_bytes, &config.run_id).await?;
-    prepare_index(cluster, &loader.id, config.dataset_bytes, &config.run_id).await?;
-    start_server(cluster, &loader.id, &config.run_id).await?;
-    wait_health(cluster, &loader.id, &config.run_id).await?;
+    install_guest(cluster.as_ref(), &loader.id, &guest_bytes, &config.run_id).await?;
+    require_guest_space(
+        cluster.as_ref(),
+        &loader.id,
+        config.dataset_bytes,
+        &config.run_id,
+    )
+    .await?;
+    prepare_index(
+        cluster.as_ref(),
+        &loader.id,
+        config.dataset_bytes,
+        &config.run_id,
+    )
+    .await?;
+    start_server(cluster.as_ref(), &loader.id, &config.run_id).await?;
+    wait_health(cluster.as_ref(), &loader.id, &config.run_id).await?;
 
-    let loaded_smaps = read_serve_smaps(cluster, &loader.id, &config.run_id).await?;
+    let loaded_smaps = read_serve_smaps(cluster.as_ref(), &loader.id, &config.run_id).await?;
+    println!(
+        "loaded index RSS: {} KiB (serve process smaps_rollup Rss)",
+        loaded_smaps.rss_kb
+    );
     let after_load_nodes = cluster.nodes().await?;
     let loaded_delta = worker_delta(before_used, sum_worker_in_use(&after_load_nodes));
     let loaded_vm_bytes = if loaded_delta > 0 {
@@ -148,10 +195,10 @@ async fn run_live_inner(cluster: &dyn ClusterApi, config: &RunConfig) -> Result<
     };
 
     deadline.check("cold load")?;
-    let cold_ms = measure_cold(cluster, config, &guest_bytes).await?;
+    require_free_capacity(&cluster.nodes().await?, config, "cold")?;
+    let cold_ms = measure_cold(cluster.as_ref(), config, &guest_bytes).await?;
 
     deadline.check("capture")?;
-    // Drop guest page cache after the index is in the serve process RAM.
     let _ = cluster
         .exec(
             &loader.id,
@@ -166,52 +213,21 @@ async fn run_live_inner(cluster: &dyn ClusterApi, config: &RunConfig) -> Result<
         )
         .await;
     tokio::time::sleep(Duration::from_secs(3)).await;
-    wait_health(cluster, &loader.id, &config.run_id).await?;
+    wait_health(cluster.as_ref(), &loader.id, &config.run_id).await?;
 
     let point = cluster
         .capture_point(&loader.id, &config.resource_name("point"), &config.run_id)
-        .await?;
-
-    // Parent/other machine for isolation: a canary on its own network.
-    let canary_net = cluster
-        .create_network(
-            &config.resource_name("net-canary"),
-            &config.run_id,
-            "canary",
-        )
-        .await?;
-    let canary_disk = cluster
-        .create_boot_disk(
-            &config.resource_name("boot-canary"),
-            &config.image,
-            &config.run_id,
-            "canary",
-        )
-        .await?;
-    let canary = cluster
-        .create_machine(
-            CreateMachine {
-                name: config.resource_name("canary"),
-                role: "canary".into(),
-                boot_disk: canary_disk.id.clone(),
-                data_disk: None,
-                network: canary_net.id.clone(),
-                point: None,
-                cpus: 1,
-                memory_gib: 1,
-                egress_nothing: true,
-            },
-            &config.run_id,
-        )
         .await?;
 
     cluster.stop_machine(&loader.id, &config.run_id).await?;
     cluster.remove_machine(&loader.id, &config.run_id).await?;
 
     deadline.check("forks")?;
+    require_free_capacity(&cluster.nodes().await?, config, "forks")?;
     let mut forks = Vec::new();
     let mut startup_ms = Vec::new();
     let mut first_query_ms = Vec::new();
+    let mut post_start = Vec::new();
     for i in 0..config.forks {
         deadline.check("start fork")?;
         let net = cluster
@@ -247,45 +263,44 @@ async fn run_live_inner(cluster: &dyn ClusterApi, config: &RunConfig) -> Result<
             .await?;
         startup_ms.push(started.elapsed().as_millis() as u64);
         let q_started = Instant::now();
-        wait_health(cluster, &fork.id, &config.run_id).await?;
-        first_query_once(cluster, &fork.id, &config.run_id).await?;
+        wait_health(cluster.as_ref(), &fork.id, &config.run_id).await?;
+        first_query_once(cluster.as_ref(), &fork.id, &config.run_id).await?;
         first_query_ms.push(q_started.elapsed().as_millis() as u64);
+        post_start.push(read_serve_smaps(cluster.as_ref(), &fork.id, &config.run_id).await?);
         forks.push(fork);
     }
 
-    deadline.check("workload")?;
+    deadline.check("concurrent load")?;
+    let (load_latency, peak_used, load_samples) =
+        concurrent_load(cluster.clone(), config, &forks).await?;
+
     let mut dirty = Vec::new();
-    for fork in &forks {
-        let (code, out) = cluster
-            .exec(
-                &fork.id,
-                &[
-                    GUEST_BIN_IN_GUEST,
-                    "workload",
-                    "--addr",
-                    &format!("127.0.0.1:{QUERY_PORT}"),
-                    "--queries",
-                    "40",
-                ],
-                false,
-                120,
-                &config.run_id,
-            )
-            .await?;
-        if code != 0 {
-            bail!("workload on {} failed: {out}", fork.name);
-        }
-        let smaps = read_serve_smaps(cluster, &fork.id, &config.run_id).await?;
+    for (fork, start) in forks.iter().zip(post_start.iter()) {
+        let after = read_serve_smaps(cluster.as_ref(), &fork.id, &config.run_id).await?;
         dirty.push(DirtySample {
             fork: fork.name.clone(),
-            private_dirty_kb: smaps.private_dirty_kb,
-            rss_kb: smaps.rss_kb,
+            post_start_private_dirty_kb: start.private_dirty_kb,
+            post_query_private_dirty_kb: after.private_dirty_kb,
+            delta_private_dirty_kb: after
+                .private_dirty_kb
+                .saturating_sub(start.private_dirty_kb),
+            post_start_private_clean_kb: start.private_clean_kb,
+            post_query_private_clean_kb: after.private_clean_kb,
+            post_start_rss_kb: start.rss_kb,
+            post_query_rss_kb: after.rss_kb,
+            post_start_anon_private_dirty_kb: start.anon_private_dirty_kb,
+            post_query_anon_private_dirty_kb: after.anon_private_dirty_kb,
+            post_start_file_private_dirty_kb: start.file_private_dirty_kb,
+            post_query_file_private_dirty_kb: after.file_private_dirty_kb,
+            post_start_vma_count: start.vma_count,
+            post_query_vma_count: after.vma_count,
+            absolute_private_dirty_kb: after.private_dirty_kb,
+            rss_kb: after.rss_kb,
         });
     }
 
-    let after_fork_nodes = cluster.nodes().await?;
-    let after_used = sum_worker_in_use(&after_fork_nodes);
-    let host_ram = worker_delta(before_used, after_used);
+    let after_used = peak_used;
+    let host_ram = worker_delta(before_used, peak_used);
     let ram_ratio = if loaded_vm_bytes == 0 {
         0.0
     } else {
@@ -293,10 +308,43 @@ async fn run_live_inner(cluster: &dyn ClusterApi, config: &RunConfig) -> Result<
     };
 
     deadline.check("isolation")?;
+    require_free_capacity(&cluster.nodes().await?, config, "isolation")?;
+    let canary_net = cluster
+        .create_network(
+            &config.resource_name("net-canary"),
+            &config.run_id,
+            "canary",
+        )
+        .await?;
+    let canary_disk = cluster
+        .create_boot_disk(
+            &config.resource_name("boot-canary"),
+            &config.image,
+            &config.run_id,
+            "canary",
+        )
+        .await?;
+    let canary = cluster
+        .create_machine(
+            CreateMachine {
+                name: config.resource_name("canary"),
+                role: "canary".into(),
+                boot_disk: canary_disk.id.clone(),
+                data_disk: None,
+                network: canary_net.id.clone(),
+                point: None,
+                cpus: 1,
+                memory_gib: 1,
+                egress_nothing: true,
+            },
+            &config.run_id,
+        )
+        .await?;
+
     let mut isolation = Vec::new();
     let mut findings = Vec::new();
     isolation_suite(
-        cluster,
+        cluster.as_ref(),
         config,
         &forks,
         &canary,
@@ -305,6 +353,10 @@ async fn run_live_inner(cluster: &dyn ClusterApi, config: &RunConfig) -> Result<
         &mut findings,
     )
     .await?;
+    findings.push(format!(
+        "Loaded index RSS is {} KiB. Absolute fork Private_Dirty includes heap dirtied before the point and is reported as info only.",
+        loaded_smaps.rss_kb
+    ));
 
     if config.try_eight && config.forks < 8 {
         findings.push(
@@ -314,6 +366,7 @@ async fn run_live_inner(cluster: &dyn ClusterApi, config: &RunConfig) -> Result<
 
     let first_query = median(&first_query_ms);
     let checks = vec![
+        loaded_rss_check(config.dataset_bytes, loaded_smaps.rss_kb),
         dirty_check(&dirty, loaded_smaps.rss_kb, config.dirty_fraction_limit),
         ram_ratio_check(host_ram, loaded_vm_bytes, config.ram_ratio_limit),
         speed_check(cold_ms, first_query, config.speedup_min),
@@ -331,6 +384,8 @@ async fn run_live_inner(cluster: &dyn ClusterApi, config: &RunConfig) -> Result<
             cold_load_ms: cold_ms,
             fork_startup_ms: startup_ms,
             fork_first_query_ms: first_query_ms,
+            load_secs: config.load_secs,
+            load_latency,
         },
         memory: MemoryReport {
             one_loaded_vm_bytes: loaded_vm_bytes,
@@ -340,11 +395,14 @@ async fn run_live_inner(cluster: &dyn ClusterApi, config: &RunConfig) -> Result<
             dirty,
             worker_memory_in_use_before: before_used.max(before_totals),
             worker_memory_in_use_after: after_used,
+            peak_worker_memory_in_use_during_load: peak_used,
+            load_memory_samples: load_samples,
+            loaded_index_rss_kb: loaded_smaps.rss_kb,
         },
         isolation,
         findings,
         unverified: vec![
-            "This harness was compiled without a live Boxd cluster; the numbers above exist only after a real run.".into(),
+            "This v3 harness was compiled without a second live cluster run; the numbers above exist only after a real run.".into(),
         ],
     };
     print!("{}", report.render_table());
@@ -352,6 +410,92 @@ async fn run_live_inner(cluster: &dyn ClusterApi, config: &RunConfig) -> Result<
     println!("wrote {}", json.display());
     println!("wrote {}", md.display());
     Ok(verdict)
+}
+
+async fn concurrent_load(
+    cluster: Arc<dyn ClusterApi>,
+    config: &RunConfig,
+    forks: &[crate::cluster::MachineInfo],
+) -> Result<(Vec<TenantLatency>, u64, Vec<u64>)> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let _stop_on_drop = StopFlag(stop.clone());
+    let samples = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sampler_cluster = cluster.clone();
+    let sampler_stop = stop.clone();
+    let sampler_samples = samples.clone();
+    let sampler = tokio::spawn(async move {
+        while !sampler_stop.load(Ordering::SeqCst) {
+            if let Ok(nodes) = sampler_cluster.nodes().await {
+                sampler_samples
+                    .lock()
+                    .expect("samples")
+                    .push(sum_worker_in_use(&nodes));
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
+
+    let mut tasks = Vec::new();
+    let timeout = config.load_secs.saturating_add(30);
+    let duration = config.load_secs.to_string();
+    for fork in forks {
+        let cluster = cluster.clone();
+        let id = fork.id.clone();
+        let name = fork.name.clone();
+        let run_id = config.run_id.clone();
+        let duration = duration.clone();
+        tasks.push(tokio::spawn(async move {
+            let addr = format!("127.0.0.1:{QUERY_PORT}");
+            let (code, out) = cluster
+                .exec(
+                    &id,
+                    &[
+                        GUEST_BIN_IN_GUEST,
+                        "workload",
+                        "--addr",
+                        &addr,
+                        "--duration-secs",
+                        &duration,
+                    ],
+                    false,
+                    timeout,
+                    &run_id,
+                )
+                .await?;
+            if code != 0 {
+                bail!("concurrent workload on {name} failed: {out}");
+            }
+            let parsed: WorkloadJson = serde_json::from_str(out.trim())
+                .with_context(|| format!("parse workload json from {name}: {out}"))?;
+            Ok::<_, anyhow::Error>(TenantLatency {
+                fork: name,
+                queries: parsed.queries,
+                p50_us: parsed.p50_us,
+                p99_us: parsed.p99_us,
+            })
+        }));
+    }
+
+    let mut latency = Vec::new();
+    for task in tasks {
+        latency.push(task.await.context("workload task")??);
+    }
+    stop.store(true, Ordering::SeqCst);
+    let _ = sampler.await;
+    let load_samples = samples.lock().expect("samples").clone();
+    let peak = load_samples.iter().copied().max().unwrap_or(0);
+    if peak == 0 {
+        bail!("no worker memory samples were recorded during concurrent load");
+    }
+    Ok((latency, peak, load_samples))
+}
+
+struct StopFlag(Arc<AtomicBool>);
+
+impl Drop for StopFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
 }
 
 async fn install_guest(
@@ -415,6 +559,43 @@ async fn prepare_index(
         .await?;
     if code != 0 {
         bail!("index failed: {out}");
+    }
+    // Drop the JSONL so a 4 GiB machine can hold the RAM index plus OS.
+    let _ = cluster
+        .exec(machine, &["rm", "-f", &data], false, 30, run_id)
+        .await;
+    Ok(())
+}
+
+async fn require_guest_space(
+    cluster: &dyn ClusterApi,
+    machine: &str,
+    dataset_bytes: u64,
+    run_id: &str,
+) -> Result<()> {
+    let (code, out) = cluster
+        .exec(
+            machine,
+            &["df", "-B1", "--output=avail", "/"],
+            false,
+            15,
+            run_id,
+        )
+        .await?;
+    if code != 0 {
+        bail!("df failed on {machine}: {out}");
+    }
+    let avail = out
+        .lines()
+        .filter_map(|line| line.trim().parse::<u64>().ok())
+        .next_back()
+        .unwrap_or(0);
+    let need = dataset_bytes.saturating_mul(2);
+    println!("guest free disk on {machine}: {avail} bytes; need at least {need}");
+    if avail < need {
+        bail!(
+            "guest disk on {machine} has {avail} free bytes, need {need} for the dataset and index; grow the boot disk and confirm the guest sees the new size"
+        );
     }
     Ok(())
 }
@@ -546,6 +727,13 @@ async fn measure_cold(
             "cold",
         )
         .await?;
+    let disk = cluster
+        .grow_disk(
+            &disk.id,
+            config::boot_disk_bytes(config.dataset_bytes),
+            &config.run_id,
+        )
+        .await?;
     let machine = cluster
         .create_machine(
             CreateMachine {
@@ -563,6 +751,7 @@ async fn measure_cold(
         )
         .await?;
     install_guest(cluster, &machine.id, guest_bytes, &config.run_id).await?;
+    require_guest_space(cluster, &machine.id, config.dataset_bytes, &config.run_id).await?;
     let started = Instant::now();
     prepare_index_disk_only(cluster, &machine.id, config.dataset_bytes, &config.run_id).await?;
     let (code, out) = cluster
@@ -634,6 +823,9 @@ async fn prepare_index_disk_only(
     if code != 0 {
         bail!("cold index failed: {out}");
     }
+    let _ = cluster
+        .exec(machine, &["rm", "-f", &data], false, 30, run_id)
+        .await;
     Ok(())
 }
 
@@ -928,13 +1120,17 @@ pub fn host_service_target(at: &str) -> String {
     format!("{at}:80")
 }
 
-fn require_free_capacity(nodes: &[crate::cluster::NodeMemory], config: &RunConfig) -> Result<()> {
-    let needed = crate::config::expected_peak_bytes(config);
+fn require_free_capacity(
+    nodes: &[crate::cluster::NodeMemory],
+    config: &RunConfig,
+    phase: &str,
+) -> Result<()> {
+    let needed = crate::config::phase_free_needed(config, phase);
     let free = crate::config::worker_free_bytes(nodes)?;
-    println!("capacity: worker free {free} bytes; expected peak with margin {needed} bytes");
+    println!("capacity ({phase}): worker free {free} bytes; this phase needs {needed} bytes");
     if free < needed {
         bail!(
-            "refusing to start: workers have {free} free bytes, need {needed} for loader + cold VM + forks plus margin"
+            "refusing to continue at {phase}: workers have {free} free bytes, need {needed} for this sequential phase plus host reserve"
         );
     }
     Ok(())
