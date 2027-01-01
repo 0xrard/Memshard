@@ -13,10 +13,13 @@ pub mod inflight;
 pub mod measure;
 pub mod ops;
 pub mod overlay;
+pub mod recover;
 pub mod refresh;
+pub mod rollback;
 pub mod router;
 pub mod sha256;
 pub mod state;
+pub mod sweep;
 pub mod token;
 pub mod under_load;
 

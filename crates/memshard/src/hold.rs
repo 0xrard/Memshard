@@ -125,12 +125,23 @@ extern "C" {
     fn flock(fd: i32, operation: i32) -> i32;
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HoldOwner {
+    pub pid: u32,
+    #[serde(default)]
+    pub kind: String,
+}
+
 pub fn set_hold(state_dir: &Path, tenant: &str, held: bool) -> Result<()> {
     fs::create_dir_all(state_dir)?;
     let _lock = DirLock::acquire(state_dir, tenant)?;
     let flag = hold_flag_path(state_dir, tenant);
     if held {
-        fs::write(&flag, b"1")?;
+        let owner = HoldOwner {
+            pid: std::process::id(),
+            kind: current_refresh_kind(state_dir).unwrap_or_else(|| "hold".into()),
+        };
+        fs::write(&flag, serde_json::to_vec(&owner)?)?;
     } else if flag.exists() {
         fs::remove_file(&flag)?;
     }
@@ -139,6 +150,113 @@ pub fn set_hold(state_dir: &Path, tenant: &str, held: bool) -> Result<()> {
 
 pub fn is_held(state_dir: &Path, tenant: &str) -> bool {
     hold_flag_path(state_dir, tenant).exists()
+}
+
+pub fn hold_owner(state_dir: &Path, tenant: &str) -> Option<HoldOwner> {
+    let bytes = fs::read(hold_flag_path(state_dir, tenant)).ok()?;
+    serde_json::from_slice(&bytes).ok().or_else(|| {
+        // Legacy flags stored a bare `1`. Treat them as an unknown owner.
+        Some(HoldOwner {
+            pid: 0,
+            kind: "legacy".into(),
+        })
+    })
+}
+
+pub fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+fn refresh_marker_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("refresh.lock")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RefreshMarker {
+    pub pid: u32,
+    pub kind: String,
+}
+
+pub fn mark_refresh_in_progress(state_dir: &Path, kind: &str) -> Result<()> {
+    fs::create_dir_all(state_dir)?;
+    let marker = RefreshMarker {
+        pid: std::process::id(),
+        kind: kind.to_owned(),
+    };
+    fs::write(refresh_marker_path(state_dir), serde_json::to_vec(&marker)?)?;
+    Ok(())
+}
+
+pub fn clear_refresh_in_progress(state_dir: &Path) -> Result<()> {
+    let path = refresh_marker_path(state_dir);
+    if path.exists() {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+pub fn refresh_marker(state_dir: &Path) -> Option<RefreshMarker> {
+    let bytes = fs::read(refresh_marker_path(state_dir)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+pub fn refresh_in_progress(state_dir: &Path) -> bool {
+    match refresh_marker(state_dir) {
+        Some(marker) => pid_alive(marker.pid),
+        None => false,
+    }
+}
+
+fn current_refresh_kind(state_dir: &Path) -> Option<String> {
+    refresh_marker(state_dir).map(|m| m.kind)
+}
+
+/// A hold is stale when its owner pid is gone, or when run state says no
+/// refresh/upgrade/rollback is in progress.
+pub fn is_stale_hold(state_dir: &Path, tenant: &str) -> bool {
+    if !is_held(state_dir, tenant) {
+        return false;
+    }
+    let owner_alive = hold_owner(state_dir, tenant)
+        .map(|owner| pid_alive(owner.pid))
+        .unwrap_or(false);
+    !owner_alive || !refresh_in_progress(state_dir)
+}
+
+pub struct RefreshGuard {
+    state_dir: PathBuf,
+}
+
+impl RefreshGuard {
+    pub fn acquire(state_dir: &Path, kind: &str) -> Result<Self> {
+        mark_refresh_in_progress(state_dir, kind)?;
+        Ok(Self {
+            state_dir: state_dir.to_path_buf(),
+        })
+    }
+}
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        let _ = clear_refresh_in_progress(&self.state_dir);
+    }
+}
+
+/// Replay held writes with `ingest`, then clear the hold. Used by recovery
+/// and by unit tests with a fake sink.
+pub fn recover_stale_hold<F>(state_dir: &Path, tenant: &str, ingest: F) -> Result<usize>
+where
+    F: FnMut(&str) -> Result<()>,
+{
+    if !is_stale_hold(state_dir, tenant) {
+        return Ok(0);
+    }
+    let n = replay_pending(state_dir, tenant, ingest)?;
+    set_hold(state_dir, tenant, false)?;
+    Ok(n)
 }
 
 /// Shared lock held for the whole direct ingest. Refresh takes the exclusive
@@ -427,5 +545,46 @@ mod tests {
         assert!(admit_write(dir.path(), "acme").unwrap().is_none());
         set_hold(dir.path(), "acme", false).unwrap();
         assert!(admit_write(dir.path(), "acme").unwrap().is_some());
+    }
+
+    #[test]
+    fn stale_hold_replays_and_clears_when_owner_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        set_hold(dir.path(), "acme", true).unwrap();
+        enqueue(dir.path(), "acme", "kept-write").unwrap();
+        // Overwrite the owner with a pid that cannot be alive.
+        let flag = dir.path().join("held").join("acme").join("HOLD");
+        fs::write(&flag, br#"{"pid":999999991,"kind":"refresh"}"#).unwrap();
+        assert!(is_stale_hold(dir.path(), "acme"));
+        let mut seen = Vec::new();
+        let n = recover_stale_hold(dir.path(), "acme", |body| {
+            seen.push(body.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(seen, vec!["kept-write".to_string()]);
+        assert!(!is_held(dir.path(), "acme"));
+        assert!(pending(dir.path(), "acme").is_empty());
+    }
+
+    #[test]
+    fn live_refresh_hold_is_not_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let _refresh = RefreshGuard::acquire(dir.path(), "refresh").unwrap();
+        set_hold(dir.path(), "acme", true).unwrap();
+        assert!(refresh_in_progress(dir.path()));
+        assert!(!is_stale_hold(dir.path(), "acme"));
+        let n = recover_stale_hold(dir.path(), "acme", |_| Ok(())).unwrap();
+        assert_eq!(n, 0);
+        assert!(is_held(dir.path(), "acme"));
+    }
+
+    #[test]
+    fn hold_is_stale_when_run_state_says_no_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        set_hold(dir.path(), "acme", true).unwrap();
+        assert!(!refresh_in_progress(dir.path()));
+        assert!(is_stale_hold(dir.path(), "acme"));
     }
 }

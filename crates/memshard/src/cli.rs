@@ -43,7 +43,7 @@ pub enum Command {
         #[command(subcommand)]
         command: IndexCommand,
     },
-    /// Add, remove, or list tenant forks.
+    /// Add, remove, list, ingest, or fork tenant VMs.
     Tenant {
         #[command(subcommand)]
         command: TenantCommand,
@@ -89,6 +89,12 @@ pub enum Command {
         /// Ingest this many MiB of unique private docs per tenant. 0 keeps the default bench.
         #[arg(long, default_value_t = 0)]
         private_docs_mib: u64,
+        /// Comma-separated tenant counts for one warm RAM-ratio sweep, e.g. 2,4,8,12,16.
+        #[arg(long)]
+        sweep: Option<String>,
+        /// Write sweep JSON here. CSV uses the same stem.
+        #[arg(long, default_value = "memshard-sweep.json")]
+        sweep_out: PathBuf,
     },
     /// Build a new generation, start replacement tenants, switch routing, remove old forks.
     Refresh {
@@ -103,6 +109,47 @@ pub enum Command {
         /// Seconds of query/ingest load when --under-load is set.
         #[arg(long, default_value_t = 20)]
         load_secs: u64,
+        /// Keep the previous generation Point for rollback. Default on.
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        keep_previous: bool,
+        /// Move this tenant first and probe it before rolling out the rest.
+        #[arg(long)]
+        canary: Option<String>,
+        /// Seconds of probe workload on the canary and the tenants still on the old generation.
+        #[arg(long, default_value_t = 20)]
+        canary_secs: u64,
+        /// Abort the canary if its p99 exceeds this multiple of the old-generation p99.
+        #[arg(long, default_value_t = 1.5)]
+        canary_max_p99_ratio: f64,
+        /// Make the new-generation canary guest return query errors, to demo auto-abort.
+        #[arg(long)]
+        canary_fail_inject: bool,
+    },
+    /// Swap the guest binary for every tenant by building a new Point from the current corpus.
+    Upgrade {
+        /// Seconds to wait for in-flight queries on an old fork after the route switches.
+        #[arg(long, default_value_t = 3)]
+        drain_secs: u64,
+        /// Run continuous queries and ingests through a local --no-auth router during upgrade.
+        #[arg(long)]
+        under_load: bool,
+        /// Seconds of query/ingest load when --under-load is set.
+        #[arg(long, default_value_t = 20)]
+        load_secs: u64,
+        /// Keep the previous generation Point for rollback. Default on.
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        keep_previous: bool,
+    },
+    /// Re-fork every tenant from the previous generation Point and rebase private docs.
+    Rollback {
+        /// Seconds to wait for in-flight queries on an old fork after the route switches.
+        #[arg(long, default_value_t = 3)]
+        drain_secs: u64,
+    },
+    /// Guest and host diagnostics.
+    Diag {
+        #[command(subcommand)]
+        command: DiagCommand,
     },
 }
 
@@ -133,5 +180,21 @@ pub enum TenantCommand {
     Ingest {
         name: String,
         file: PathBuf,
+    },
+    /// Create `dst` from the current Point plus a verified copy of `src` private docs.
+    Fork {
+        src: String,
+        dst: String,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum DiagCommand {
+    /// Record guest meminfo, serve RSS/Pss/Private_Dirty, slab, and page tables.
+    Mem {
+        tenant: String,
+        /// Optional step label stored with the snapshot.
+        #[arg(long, default_value = "snapshot")]
+        step: String,
     },
 }

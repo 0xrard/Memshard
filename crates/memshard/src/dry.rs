@@ -3,7 +3,7 @@
 use anyhow::Result;
 use memshard_killtest::connect;
 
-use crate::cli::{Cli, Command, IndexCommand, TenantCommand};
+use crate::cli::{Cli, Command, DiagCommand, IndexCommand, TenantCommand};
 
 pub fn execute(cli: &Cli) -> Result<()> {
     if connect::client_open_attempts() != 0 {
@@ -44,6 +44,9 @@ fn command_name(command: &Command) -> String {
         Command::Tenant {
             command: TenantCommand::Ingest { name, file },
         } => format!("tenant ingest {name} {}", file.display()),
+        Command::Tenant {
+            command: TenantCommand::Fork { src, dst },
+        } => format!("tenant fork {src} {dst}"),
         Command::Query { tenant, q, .. } => format!("query {tenant} {q}"),
         Command::Serve {
             listen,
@@ -55,15 +58,31 @@ fn command_name(command: &Command) -> String {
         Command::Bench {
             tenants,
             private_docs_mib,
+            sweep,
             ..
-        } => format!("bench --tenants {tenants} --private-docs-mib {private_docs_mib}"),
+        } => format!(
+            "bench --tenants {tenants} --private-docs-mib {private_docs_mib} --sweep {}",
+            sweep.as_deref().unwrap_or("-")
+        ),
         Command::Refresh {
             dataset_gib,
             drain_secs,
             under_load,
             load_secs,
+            canary,
+            ..
         } => format!(
-            "refresh --dataset-gib {dataset_gib} --drain-secs {drain_secs} --under-load {under_load} --load-secs {load_secs}"
+            "refresh --dataset-gib {dataset_gib} --drain-secs {drain_secs} --under-load {under_load} --load-secs {load_secs} --canary {}",
+            canary.as_deref().unwrap_or("-")
         ),
+        Command::Upgrade {
+            under_load,
+            load_secs,
+            ..
+        } => format!("upgrade --under-load {under_load} --load-secs {load_secs}"),
+        Command::Rollback { drain_secs } => format!("rollback --drain-secs {drain_secs}"),
+        Command::Diag {
+            command: DiagCommand::Mem { tenant, step },
+        } => format!("diag mem {tenant} --step {step}"),
     }
 }

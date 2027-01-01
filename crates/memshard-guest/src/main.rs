@@ -136,6 +136,11 @@ enum Command {
         #[arg(long, default_value = private::DEFAULT_JSONL)]
         private_jsonl: PathBuf,
     },
+    /// Print /proc/meminfo, serve RSS/Pss/Private_Dirty, slab, and page tables.
+    DiagMem {
+        #[arg(long, default_value = "snapshot")]
+        step: String,
+    },
 }
 
 fn main() -> Result<()> {
@@ -243,6 +248,11 @@ fn main() -> Result<()> {
         }
         Command::MemReport { pid, private_jsonl } => {
             let report = mem_report::capture(pid, &private_jsonl)?;
+            println!("{}", serde_json::to_string(&report)?);
+            Ok(())
+        }
+        Command::DiagMem { step } => {
+            let report = mem_report::capture_diag(&step)?;
             println!("{}", serde_json::to_string(&report)?);
             Ok(())
         }

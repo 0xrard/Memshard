@@ -24,17 +24,36 @@ pub async fn refresh_under_load(
     drain_secs: u64,
     load_secs: u64,
 ) -> Result<()> {
+    run_under_load(cli, dataset_gib, drain_secs, load_secs, "refresh").await
+}
+
+pub async fn upgrade_under_load(cli: &Cli, drain_secs: u64, load_secs: u64) -> Result<()> {
+    let dataset_gib = {
+        let state = GenerationState::load(&cli.state_dir)?;
+        state.dataset_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+    };
+    let _ = drain_secs;
+    run_under_load(cli, dataset_gib, drain_secs, load_secs, "upgrade").await
+}
+
+async fn run_under_load(
+    cli: &Cli,
+    dataset_gib: f64,
+    drain_secs: u64,
+    load_secs: u64,
+    kind: &str,
+) -> Result<()> {
     let state = GenerationState::load(&cli.state_dir)?;
     if state.tenants.len() < 2 {
-        bail!("refresh --under-load needs at least two tenants");
+        bail!("{kind} --under-load needs at least two tenants");
     }
     let before = snapshot_exports(cli, &state).await?;
-    println!("private docs before refresh:");
+    println!("private docs before {kind}:");
     for (name, export) in &before {
         println!("  {name} {}", export.count);
     }
 
-    let mut child = spawn_router(cli)?;
+    let child = spawn_router(cli)?;
     wait_router().await?;
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -42,6 +61,7 @@ pub async fn refresh_under_load(
     let queries_failed = Arc::new(AtomicU64::new(0));
     let writes_acked = Arc::new(AtomicU64::new(0));
     let writes_lost = Arc::new(AtomicU64::new(0));
+    let http_503 = Arc::new(AtomicU64::new(0));
     let acked_docs = Arc::new(Mutex::new(BTreeMap::<String, Vec<String>>::new()));
     let names: Vec<String> = state.tenants.keys().cloned().collect();
     let mut tasks = Vec::new();
@@ -51,6 +71,7 @@ pub async fn refresh_under_load(
         let queries_failed = queries_failed.clone();
         let writes_acked = writes_acked.clone();
         let writes_lost = writes_lost.clone();
+        let http_503 = http_503.clone();
         let acked_docs = acked_docs.clone();
         tasks.push(tokio::task::spawn_blocking(move || {
             let mut i = 0_u64;
@@ -64,6 +85,10 @@ pub async fn refresh_under_load(
                 ) {
                     Ok((200, _)) => {
                         queries_ok.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok((503, _)) => {
+                        http_503.fetch_add(1, Ordering::SeqCst);
+                        queries_failed.fetch_add(1, Ordering::SeqCst);
                     }
                     _ => {
                         queries_failed.fetch_add(1, Ordering::SeqCst);
@@ -89,6 +114,10 @@ pub async fn refresh_under_load(
                             .or_default()
                             .push(line);
                     }
+                    Ok((503, _)) => {
+                        http_503.fetch_add(1, Ordering::SeqCst);
+                        writes_lost.fetch_add(1, Ordering::SeqCst);
+                    }
                     _ => {
                         writes_lost.fetch_add(1, Ordering::SeqCst);
                     }
@@ -101,6 +130,42 @@ pub async fn refresh_under_load(
 
     tokio::time::sleep(Duration::from_secs(load_secs.clamp(1, 5))).await;
     let refresh_result = refresh::refresh_generation_inner(cli, dataset_gib, drain_secs).await;
+    finish_under_load(
+        cli,
+        state,
+        before,
+        child,
+        stop,
+        tasks,
+        queries_ok,
+        queries_failed,
+        writes_acked,
+        writes_lost,
+        http_503,
+        acked_docs,
+        refresh_result,
+        kind,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_under_load(
+    cli: &Cli,
+    state: GenerationState,
+    before: BTreeMap<String, overlay::Export>,
+    mut child: Child,
+    stop: Arc<AtomicBool>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    queries_ok: Arc<AtomicU64>,
+    queries_failed: Arc<AtomicU64>,
+    writes_acked: Arc<AtomicU64>,
+    writes_lost: Arc<AtomicU64>,
+    http_503: Arc<AtomicU64>,
+    acked_docs: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
+    refresh_result: Result<()>,
+    kind: &str,
+) -> Result<()> {
     tokio::time::sleep(Duration::from_secs(2)).await;
     stop.store(true, Ordering::SeqCst);
     for task in tasks {
@@ -116,6 +181,7 @@ pub async fn refresh_under_load(
     let acked = writes_acked.load(Ordering::SeqCst);
     let lost = writes_lost.load(Ordering::SeqCst);
     let failed_q = queries_failed.load(Ordering::SeqCst);
+    let n503 = http_503.load(Ordering::SeqCst);
     let acked_map = acked_docs.lock().expect("acked docs").clone();
     let landed: u64 = after
         .iter()
@@ -125,13 +191,14 @@ pub async fn refresh_under_load(
         })
         .sum();
 
-    println!("MemShard refresh under load");
+    println!("MemShard {kind} under load");
     println!("  queries ok:     {}", queries_ok.load(Ordering::SeqCst));
     println!("  queries failed: {failed_q}");
     println!("  writes acked:   {acked}");
     println!("  writes lost:    {lost}");
     println!("  writes landed:  {landed}");
-    println!("private docs after refresh:");
+    println!("  http 503:       {n503}");
+    println!("private docs after {kind}:");
     let mut content_ok = true;
     for (name, export) in &after {
         let before_export = before.get(name);
@@ -160,10 +227,10 @@ pub async fn refresh_under_load(
         }
     }
     refresh_result?;
-    if failed_q > 0 || lost > 0 || acked != landed || !content_ok {
+    if failed_q > 0 || lost > 0 || acked != landed || !content_ok || n503 > 0 {
         println!("FAIL");
         bail!(
-            "refresh under load failed: acked={acked} landed={landed} lost={lost} query_errors={failed_q} content_ok={content_ok}"
+            "{kind} under load failed: acked={acked} landed={landed} lost={lost} query_errors={failed_q} http_503={n503} content_ok={content_ok}"
         );
     }
     println!("PASS");

@@ -34,6 +34,7 @@ struct Shared {
 pub async fn serve(cli: &Cli, listen: &str, idle_secs: u64, no_auth: bool) -> Result<()> {
     let _ = GenerationState::load(&cli.state_dir)?;
     let cluster = Arc::new(LiveCluster::connect().await?);
+    crate::recover::recover_stale_holds(cluster.as_ref(), cli).await?;
     let shared = Arc::new(Shared {
         last_query: Mutex::new(BTreeMap::new()),
         inflight: Mutex::new(BTreeMap::new()),

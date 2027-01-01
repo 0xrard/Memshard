@@ -27,6 +27,20 @@ pub struct TenantRecord {
     pub private_docs: u64,
 }
 
+/// One retained previous generation. At most one is kept so rollback stays cheap.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviousGeneration {
+    pub generation: u32,
+    pub point_id: String,
+    pub point_name: String,
+    pub dataset_bytes: u64,
+    #[serde(default)]
+    pub loaded_rss_kb: u64,
+    #[serde(default)]
+    pub loaded_vm_bytes: u64,
+    pub index_disk_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GenerationState {
     pub run_id: String,
@@ -43,6 +57,23 @@ pub struct GenerationState {
     pub loaded_vm_bytes: u64,
     pub index_disk_id: Option<String>,
     pub tenants: BTreeMap<String, TenantRecord>,
+    /// Previous Point kept for `memshard rollback`. Absent on generation 1.
+    #[serde(default)]
+    pub previous: Option<PreviousGeneration>,
+}
+
+impl GenerationState {
+    pub fn snapshot_previous(&self) -> PreviousGeneration {
+        PreviousGeneration {
+            generation: self.generation,
+            point_id: self.point_id.clone(),
+            point_name: self.point_name.clone(),
+            dataset_bytes: self.dataset_bytes,
+            loaded_rss_kb: self.loaded_rss_kb,
+            loaded_vm_bytes: self.loaded_vm_bytes,
+            index_disk_id: self.index_disk_id.clone(),
+        }
+    }
 }
 
 impl GenerationState {
@@ -147,11 +178,13 @@ mod tests {
             loaded_vm_bytes: 20,
             index_disk_id: None,
             tenants: BTreeMap::new(),
+            previous: None,
         };
         state.save(dir.path()).unwrap();
         let loaded = GenerationState::load(dir.path()).unwrap();
         assert_eq!(loaded.run_id, "testrun1");
         assert_eq!(loaded.generation, 1);
+        assert!(loaded.previous.is_none());
     }
 
     #[test]
@@ -170,6 +203,7 @@ mod tests {
             loaded_vm_bytes: 20,
             index_disk_id: None,
             tenants: BTreeMap::new(),
+            previous: None,
         };
         state.save(dir.path()).unwrap();
         state.generation = 2;
@@ -222,6 +256,7 @@ mod tests {
             loaded_vm_bytes: 20,
             index_disk_id: None,
             tenants,
+            previous: None,
         };
         state.save(dir.path()).unwrap();
         let mut hibernated = BTreeMap::new();
@@ -235,5 +270,40 @@ mod tests {
         assert_eq!(tenant.generation, 2);
         assert!(tenant.hibernated);
         assert_eq!(tenant.last_query_unix, 50);
+    }
+
+    #[test]
+    fn previous_generation_round_trip_keeps_one_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = GenerationState {
+            run_id: "testrun1".into(),
+            generation: 2,
+            point_id: "pt_2".into(),
+            point_name: "ms-testrun1-point-g2".into(),
+            dataset_bytes: 1024,
+            memory_gib: 4,
+            cpus: 2,
+            image: "debian".into(),
+            loaded_rss_kb: 10,
+            loaded_vm_bytes: 20,
+            index_disk_id: Some("disk-2".into()),
+            tenants: BTreeMap::new(),
+            previous: None,
+        };
+        state.previous = Some(PreviousGeneration {
+            generation: 1,
+            point_id: "pt_1".into(),
+            point_name: "ms-testrun1-point-g1".into(),
+            dataset_bytes: 1024,
+            loaded_rss_kb: 10,
+            loaded_vm_bytes: 20,
+            index_disk_id: Some("disk-1".into()),
+        });
+        state.save(dir.path()).unwrap();
+        let loaded = GenerationState::load(dir.path()).unwrap();
+        let previous = loaded.previous.expect("previous generation");
+        assert_eq!(previous.generation, 1);
+        assert_eq!(previous.point_id, "pt_1");
+        assert_eq!(previous.index_disk_id.as_deref(), Some("disk-1"));
     }
 }

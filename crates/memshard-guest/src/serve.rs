@@ -111,7 +111,6 @@ fn handle(
         body.len()
     );
     stream.write_all(response.as_bytes())?;
-    private::release_heap();
     Ok(())
 }
 
@@ -127,6 +126,12 @@ fn route(
         return ("200 OK", "{\"ok\":true}".into());
     }
     if path.starts_with("/query") {
+        if fail_inject_enabled() {
+            return (
+                "500 Internal Server Error",
+                "{\"error\":\"canary fail inject\"}".into(),
+            );
+        }
         let q = query_param(path, "q").unwrap_or_else(|| "alpha".into());
         let n = query_param(path, "n")
             .and_then(|v| v.parse().ok())
@@ -179,6 +184,12 @@ fn merged_query(
     let private_hits = overlay.search(q, n)?;
     let merged = private::merge_hits(base, private_hits, n);
     Ok(private::query_json(&merged))
+}
+
+pub const FAIL_INJECT_PATH: &str = "/var/lib/memshard/canary-fail";
+
+pub fn fail_inject_enabled() -> bool {
+    Path::new(FAIL_INJECT_PATH).exists()
 }
 
 fn query_param(path: &str, key: &str) -> Option<String> {
@@ -458,6 +469,24 @@ mod tests {
         assert_eq!(parse_hits("{\"hits\":3}"), Some(3));
         assert_eq!(parse_hits("{\"hits\":3,\"results\":[]}"), Some(3));
         assert_eq!(parse_hits("{\"error\":\"boom\"}"), None);
+    }
+
+    #[test]
+    fn query_path_does_not_trim_heap_after_every_request() {
+        let src = include_str!("serve.rs");
+        let handle = src.find("fn handle(").unwrap();
+        let route = src.find("fn route(").unwrap();
+        let handle_src = &src[handle..route];
+        assert!(
+            !handle_src.contains("release_heap"),
+            "malloc_trim must not run after every query request"
+        );
+        let private = include_str!("private.rs");
+        assert!(private.contains("release_heap()"));
+        let ingest = private.find("pub fn ingest_reader").unwrap();
+        let commit = private.find("writer.commit()").unwrap();
+        assert!(private[ingest..].contains("release_heap()"));
+        assert!(private[commit..].contains("release_heap()"));
     }
 
     #[test]

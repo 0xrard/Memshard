@@ -44,6 +44,9 @@ fn credentials_are_never_printed() {
         "overlay.rs",
         "under_load.rs",
         "refresh.rs",
+        "rollback.rs",
+        "recover.rs",
+        "sweep.rs",
     ] {
         let text = src(name);
         assert!(!text.contains("VIRTAX_API_KEY"));

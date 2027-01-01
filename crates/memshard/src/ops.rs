@@ -9,7 +9,7 @@ use memshard_killtest::cluster::{ClusterApi, CreateMachine};
 use memshard_killtest::config::{self, boot_disk_bytes, resolve_guest_bin, validate_run_id};
 use memshard_killtest::live::LiveCluster;
 
-use crate::cli::{Cli, Command, IndexCommand, TenantCommand};
+use crate::cli::{Cli, Command, DiagCommand, IndexCommand, TenantCommand};
 use crate::guest;
 use crate::hold;
 use crate::measure;
@@ -34,6 +34,9 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
         Command::Tenant {
             command: TenantCommand::Ingest { name, file },
         } => tenant_ingest(&cli, name, file).await,
+        Command::Tenant {
+            command: TenantCommand::Fork { src, dst },
+        } => tenant_fork(&cli, src, dst).await,
         Command::Query { tenant, q, n } => {
             let body = query_tenant(&cli, tenant, q, *n).await?;
             print!("{body}");
@@ -51,6 +54,11 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
         Command::Down { list_only } => down(&cli, *list_only).await,
         Command::Bench { .. } => crate::bench::run(&cli).await,
         Command::Refresh { dataset_gib, .. } => refresh(&cli, *dataset_gib).await,
+        Command::Upgrade { .. } => crate::refresh::upgrade_generation(&cli).await,
+        Command::Rollback { .. } => crate::rollback::rollback_generation(&cli).await,
+        Command::Diag {
+            command: DiagCommand::Mem { tenant, step },
+        } => diag_mem(&cli, tenant, step).await,
     }
 }
 
@@ -209,6 +217,7 @@ async fn index_build_inner(cluster: &dyn ClusterApi, spec: &IndexBuildSpec<'_>) 
         loaded_vm_bytes,
         index_disk_id: Some(index_disk.id),
         tenants: Default::default(),
+        previous: None,
     };
     state.save(&spec.cli.state_dir)?;
     println!(
@@ -570,6 +579,120 @@ async fn tenant_ingest(cli: &Cli, name: &str, file: &std::path::Path) -> Result<
 
 async fn refresh(cli: &Cli, dataset_gib: f64) -> Result<()> {
     crate::refresh::refresh_generation(cli, dataset_gib).await
+}
+
+async fn tenant_fork(cli: &Cli, src: &str, dst: &str) -> Result<()> {
+    let src = validate_tenant_name(src)?;
+    let dst = validate_tenant_name(dst)?;
+    if src == dst {
+        bail!("tenant fork needs two different names");
+    }
+    let started = std::time::Instant::now();
+    let mut state = GenerationState::load(&cli.state_dir)?;
+    let src_record = state
+        .tenants
+        .get(&src)
+        .cloned()
+        .with_context(|| format!("unknown tenant {src}"))?;
+    if state.tenants.contains_key(&dst) {
+        bail!("tenant {dst} already exists");
+    }
+    let cluster = connect_live().await?;
+    ensure_awake(cluster.as_ref(), &mut state, &src).await?;
+    let exported = overlay::export_private(
+        cluster.as_ref(),
+        &src_record.machine_id,
+        &state.run_id,
+        cli.warm_health_secs,
+    )
+    .await?;
+    let mut record =
+        start_tenant(cluster.as_ref(), &state, &dst, &dst, cli.warm_health_secs).await?;
+    if exported.count > 0 {
+        if let Err(err) = overlay::ingest_bytes(
+            cluster.as_ref(),
+            &record.machine_id,
+            exported.jsonl.as_bytes(),
+            &state.run_id,
+            cli.warm_health_secs,
+        )
+        .await
+        {
+            let _ = remove_tenant(cluster.as_ref(), &state.run_id, &record).await;
+            return Err(err.context(format!("private copy from {src} to {dst} failed")));
+        }
+    }
+    let verified = overlay::export_private(
+        cluster.as_ref(),
+        &record.machine_id,
+        &state.run_id,
+        cli.warm_health_secs,
+    )
+    .await?;
+    if let Err(err) = overlay::verify_rebase(&exported, &verified) {
+        let _ = remove_tenant(cluster.as_ref(), &state.run_id, &record).await;
+        return Err(err.context(format!(
+            "tenant fork verification failed for {dst}; {src} left untouched"
+        )));
+    }
+    let plaintext = token::mint()?;
+    record.token_hash = token::hash_token(&plaintext);
+    record.private_docs = verified.count;
+    state.tenants.insert(dst.clone(), record);
+    state.save(&cli.state_dir)?;
+    println!(
+        "tenant {dst} ready in {} ms from {src}; private_docs={} checksum={}",
+        started.elapsed().as_millis(),
+        verified.count,
+        verified.checksum
+    );
+    println!("token: {plaintext}");
+    println!("store this token now; only a hash is kept in state");
+    println!("source tenant {src} was left untouched");
+    Ok(())
+}
+
+async fn diag_mem(cli: &Cli, tenant: &str, step: &str) -> Result<()> {
+    let tenant = validate_tenant_name(tenant)?;
+    let mut state = GenerationState::load(&cli.state_dir)?;
+    let cluster = connect_live().await?;
+    ensure_awake(cluster.as_ref(), &mut state, &tenant).await?;
+    let record = state
+        .tenants
+        .get(&tenant)
+        .cloned()
+        .with_context(|| format!("unknown tenant {tenant}"))?;
+    let (code, out) = cluster
+        .exec(
+            &record.machine_id,
+            &[
+                memshard_killtest::config::GUEST_BIN_IN_GUEST,
+                "diag-mem",
+                "--step",
+                step,
+            ],
+            false,
+            20,
+            &state.run_id,
+        )
+        .await?;
+    if code != 0 {
+        bail!("diag mem failed on {tenant}: {out}");
+    }
+    println!("{}", out.trim());
+    let path = cli.state_dir.join(format!("diag-mem-{tenant}.jsonl"));
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    writeln!(file, "{}", out.trim())?;
+    println!("appended guest snapshot to {}", path.display());
+    println!(
+        "correlate this guest snapshot with host-side per-VM process RSS taken separately"
+    );
+    Ok(())
 }
 
 pub fn read_guest(cli: &Cli) -> Result<Vec<u8>> {

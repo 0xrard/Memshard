@@ -33,13 +33,19 @@ pub async fn run(cli: &Cli) -> Result<()> {
         load_secs,
         keep,
         private_docs_mib,
+        sweep,
+        sweep_out,
     } = &cli.command
     else {
         unreachable!()
     };
+    if sweep.is_some() {
+        return crate::sweep::run(cli).await;
+    }
     if *tenants < 2 || *tenants > 8 {
         bail!("--tenants must be between 2 and 8");
     }
+    let _ = sweep_out;
     let run_id = match &cli.run_id {
         Some(id) => validate_run_id(id)?,
         None => config::new_run_id(),

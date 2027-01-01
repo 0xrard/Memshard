@@ -15,11 +15,16 @@ MemShard keeps one loaded generation of the shared corpus and starts a separate 
 - `memshard index build` loads a dataset, builds a Tantivy RAM index, captures a Point, copies the Point boot disk for a later fair cold baseline, then deletes the loader.
 - `memshard tenant add|rm|ls` starts each tenant from the current Point on its own network with `Egress::Nothing`, mints a bearer token, and health-checks the guest before the tenant is marked ready.
 - `memshard tenant ingest` appends private JSONL documents to that tenant only.
-- `memshard query` and `memshard serve` send queries into the tenant VM. The guest server stays bound to `127.0.0.1`. `serve` requires `Authorization: Bearer <token>` unless `--no-auth` is set for a bench or local demo.
+- `memshard tenant fork <src> <dst>` starts `dst` from the current Point, copies `src` private docs with count and checksum verification, mints a new token for `dst`, and leaves `src` untouched.
+- `memshard query` and `memshard serve` send queries into the tenant VM. The guest server stays bound to `127.0.0.1`. `serve` requires `Authorization: Bearer <token>` unless `--no-auth` is set for a bench or local demo. On start, the router recovers a stale hold left by a crashed refresh.
 - `memshard status` prints tenants, the current Point, and worker memory from the virtax API.
 - `memshard bench` reprints the headline numbers with a **fair** cold baseline: a fresh VM that loads a **prebuilt** index from disk into RAM. The from-scratch number is still printed and labelled.
-- `memshard down` lists, then deletes, only the resources this run created.
-- `memshard refresh` builds a new generation Point, starts replacement tenants one at a time, copies each tenant's private docs, switches that tenant's route, then removes the old fork. Old tenants keep answering until their own route moves. The previous Point stays until `memshard down`.
+- `memshard bench --sweep 2,4,8,12,16` measures host RAM ratio at each tenant count in one warm session and writes JSON plus CSV. It stops with a clear message if virtax refuses capacity.
+- `memshard down` lists, then deletes, only the resources this run created, including a kept previous generation.
+- `memshard refresh` builds a new generation Point, starts replacement tenants one at a time, copies each tenant's private docs, switches that tenant's route, then removes the old fork. Old tenants keep answering until their own route moves. `--keep-previous` (default on) retains at most one previous Point. `--canary <tenant>` moves that tenant first, probes it, and rolls the canary back if errors appear or p99 regresses past `--canary-max-p99-ratio`.
+- `memshard upgrade --guest-bin <path>` builds a new Point from the current corpus with that guest binary and rolls tenants the same way as refresh, including `--under-load`.
+- `memshard rollback` re-forks every tenant from the previous Point, rebases private docs written after the refresh, and prints timings.
+- `memshard diag mem <tenant>` records guest `/proc/meminfo`, serve RSS/Pss/Private_Dirty, slab, and page tables so a later host-side per-VM RSS sample can be correlated.
 - `memshard serve --idle-secs 120` hibernates idle tenant VMs with the virtax SDK and wakes them on the next query. After wake, guest wall-clock time can jump forward by the sleep duration; monotonic timers used by health checks and query timeouts do not have to jump with it.
 
 ## How MemShard uses virtax
@@ -286,6 +291,22 @@ Quick shared-corpus bench:
 ./target/release/memshard bench --tenants 6 --dataset-gib 0.5 --memory-gib 2 --load-secs 30
 ```
 
+Scale sweep, including larger tenant counts with a short load per point:
+
+```bash
+./target/release/memshard bench --sweep 2,4,8,12,16 --dataset-gib 0.5 --memory-gib 1 --load-secs 10
+```
+
+Upgrade, rollback, canary, fork, and guest memory diagnosis:
+
+```bash
+./target/release/memshard upgrade --guest-bin target/release/memshard-guest --under-load --load-secs 20
+./target/release/memshard rollback
+./target/release/memshard refresh --dataset-gib 0.5 --canary t0 --canary-secs 20
+./target/release/memshard tenant fork acme acme2
+./target/release/memshard diag mem acme --step after-ingest
+```
+
 ### virtax on boxd.sh (copy-paste install that worked live)
 
 This installs a throwaway single-node cluster. MemShard never runs the installer and never edits `cluster.toml`. virtax **0.1.30** was used. Official one-server guide: [https://docs.virtax.dev/setup/install/one-server](https://docs.virtax.dev/setup/install/one-server). The machine user below is the default login on that image.
@@ -328,9 +349,11 @@ The API key file is `.virtax-state/api-key`. The `export` above reads it without
 
 ## Refresh and private ingest
 
-`memshard refresh` sets the tenant hold under the hold-dir lock, waits for in-flight direct writes to finish, then exports each tenant's private docs from the old fork, ingests them into the new fork, and checks count plus checksum before the route switches. If verification fails, refresh aborts and keeps the old fork. During that tenant's switch window the router holds ingest requests for up to 30 s, queries keep going to the old fork, and held writes are replayed onto the new fork after the switch. The hold flag is cleared before a final replay pass. Each held write is its own file; the router removes that file after it sees completion. `refresh --under-load` fails unless acked writes equal the increase in private doc counts and the expected doc-id checksum matches the landed docs.
+`memshard refresh`, `upgrade`, and `rollback` set the tenant hold under the hold-dir lock, wait for in-flight direct writes to finish, then export each tenant's private docs from the old fork, ingest them into the new fork, and check count plus checksum before the route switches. If verification fails, the switch aborts and keeps the old fork. During that tenant's switch window the router holds ingest requests for up to 30 s, queries keep going to the old fork, and held writes are replayed onto the new fork after the switch. The hold flag is cleared before a final replay pass. Each held write is its own file; the router removes that file after it sees completion. If refresh crashes, the hold can stay set; router start and the next refresh, upgrade, or rollback replay those held writes onto the current tenant machine and clear the hold. `refresh --under-load` and `upgrade --under-load` fail unless acked writes equal the increase in private doc counts, the expected doc-id checksum matches the landed docs, and no request returns 503.
 
-Private ingest is chunked into 4 MiB batches. Temp ingest files live under `/var/lib/memshard`. The guest private writer uses one thread, Tantivy's minimum budget, and no merges, then drops the writer after each commit. The serve process sets glibc to return free heap immediately and asks the kernel to drop cached file pages. `--private-docs-mib` reports host `memory_in_use` before ingest and after a short settle, plus host delta / private bytes, and prints guest serve RSS, helper RSS, page cache, and `/tmp` usage at each ingest step.
+`--canary-fail-inject` makes the new-generation canary guest return query errors so the auto-abort path can be demonstrated. `--keep-previous false` drops the previous Point after a successful refresh or upgrade. `down` still removes every kept Point and disk.
+
+Private ingest is chunked into 4 MiB batches. Temp ingest files live under `/var/lib/memshard`. The guest private writer uses one thread, Tantivy's minimum budget, and no merges, then drops the writer after each commit. The serve process sets glibc to return free heap after an ingest batch commit, not after every query. `--private-docs-mib` reports host `memory_in_use` before ingest and after a short settle, plus host delta / private bytes, and prints guest serve RSS, helper RSS, page cache, and `/tmp` usage at each ingest step.
 
 ## Safety
 
@@ -350,7 +373,8 @@ Private ingest is chunked into 4 MiB batches. Temp ingest files live under `/var
 - Same-network peers are reachable. Isolation depends on one network per tenant.
 - `memshard bench` needs at least two tenants so the cross-tenant probe has a target.
 - Fair cold still pays VM boot plus loading the prebuilt index into RAM. It does not include dataset generation.
-- Refresh needs room for the old tenants plus one extra VM (loader, then one replacement). It does not start every new tenant before removing the old ones.
+- Refresh, upgrade, rollback, and canary need room for the old tenants plus one extra VM (loader, then one replacement). They do not start every new tenant before removing the old ones.
+- Rollback needs a previous generation kept by `--keep-previous`. At most one previous Point is retained.
 - After hibernate, do not trust guest wall-clock time. MemShard health and query paths wait on monotonic timeouts.
 - Eight tenants at 4 GiB each did not fit on this worker. virtax's default 1x nominal overcommit caps the 31.4 GiB worker at 6×4 GiB + 4 GiB point = 28 GiB committed, even though physical RAM still had more than 24 GiB free. That is a scheduler admission limit, not memory pressure. The cap is the `overcommit` setting in `cluster.toml`. MemShard did not change it. The 0.5 GiB `fcb73c4` run did reach 8 tenants, at 1.40x host RAM versus one VM.
 - This tree's unit tests do not replace a live cluster run of `memshard bench`.
