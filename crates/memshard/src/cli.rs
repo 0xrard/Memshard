@@ -53,6 +53,9 @@ pub enum Command {
     Serve {
         #[arg(long, default_value = "127.0.0.1:8080")]
         listen: String,
+        /// Hibernate a tenant after this many idle seconds. 0 disables hibernate.
+        #[arg(long, default_value_t = 120)]
+        idle_secs: u64,
     },
     /// Print tenants, current point, and worker memory from the API.
     Status,

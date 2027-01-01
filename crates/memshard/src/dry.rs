@@ -42,7 +42,9 @@ fn command_name(command: &Command) -> String {
             command: TenantCommand::Ls,
         } => "tenant ls".into(),
         Command::Query { tenant, q, .. } => format!("query {tenant} {q}"),
-        Command::Serve { listen } => format!("serve --listen {listen}"),
+        Command::Serve { listen, idle_secs } => {
+            format!("serve --listen {listen} --idle-secs {idle_secs}")
+        }
         Command::Status => "status".into(),
         Command::Down { list_only } => format!("down list_only={list_only}"),
         Command::Bench { tenants, .. } => format!("bench --tenants {tenants}"),

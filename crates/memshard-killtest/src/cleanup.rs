@@ -474,6 +474,32 @@ mod tests {
             }
             Ok(())
         }
+        async fn hibernate_machine(&self, id: &str, run_id: &str) -> anyhow::Result<()> {
+            let machine = self.get_machine(id).await?;
+            assert_owned(
+                crate::ownership::ResourceKind::Machine,
+                id,
+                &machine.name,
+                &machine.labels,
+                run_id,
+            )
+            .map_err(anyhow::Error::msg)?;
+            self.log(format!("hibernate {id}"));
+            Ok(())
+        }
+        async fn wake_machine(&self, id: &str, run_id: &str) -> anyhow::Result<()> {
+            let machine = self.get_machine(id).await?;
+            assert_owned(
+                crate::ownership::ResourceKind::Machine,
+                id,
+                &machine.name,
+                &machine.labels,
+                run_id,
+            )
+            .map_err(anyhow::Error::msg)?;
+            self.log(format!("wake {id}"));
+            Ok(())
+        }
         async fn remove_machine(&self, id: &str, run_id: &str) -> anyhow::Result<()> {
             let machine = self.get_machine(id).await?;
             assert_owned(

@@ -650,6 +650,58 @@ impl ClusterApi for LiveCluster {
         Ok(())
     }
 
+    async fn hibernate_machine(&self, id: &str, run_id: &str) -> Result<()> {
+        let machine = self.get_machine(id).await?;
+        assert_owned(
+            ResourceKind::Machine,
+            id,
+            &machine.name,
+            &machine.labels,
+            run_id,
+        )
+        .map_err(anyhow::Error::msg)?;
+        if machine.phase == Phase::Hibernated.to_string() {
+            return Ok(());
+        }
+        arrived(
+            sdk_wait(
+                "hibernate machine",
+                STOP_WAIT,
+                self.client.machine(id).hibernate().wait(),
+            )
+            .await??,
+            "hibernate machine",
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn wake_machine(&self, id: &str, run_id: &str) -> Result<()> {
+        let machine = self.get_machine(id).await?;
+        assert_owned(
+            ResourceKind::Machine,
+            id,
+            &machine.name,
+            &machine.labels,
+            run_id,
+        )
+        .map_err(anyhow::Error::msg)?;
+        if machine.phase == Phase::Running.to_string() {
+            return Ok(());
+        }
+        arrived(
+            sdk_wait(
+                "wake machine",
+                MACHINE_WAIT,
+                self.client.machine(id).wake().wait(),
+            )
+            .await??,
+            "wake machine",
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn remove_machine(&self, id: &str, run_id: &str) -> Result<()> {
         let machine = self.get_machine(id).await?;
         assert_owned(

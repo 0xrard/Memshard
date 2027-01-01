@@ -1,30 +1,54 @@
 //! Small HTTP router. Queries are forwarded by exec into the tenant VM so the
-//! guest server can stay bound to localhost.
+//! guest server can stay bound to localhost. Idle tenants hibernate; a query wakes them.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{bail, Result};
 use memshard_killtest::live::LiveCluster;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Mutex;
 
 use crate::cli::Cli;
 use crate::guest;
+use crate::ops::{ensure_awake, hibernate_idle};
 use crate::state::{validate_tenant_name, GenerationState};
 
-pub async fn serve(cli: &Cli, listen: &str) -> Result<()> {
-    let state = GenerationState::load(&cli.state_dir)?;
+pub async fn serve(cli: &Cli, listen: &str, idle_secs: u64) -> Result<()> {
+    let _ = GenerationState::load(&cli.state_dir)?;
     let cluster = Arc::new(LiveCluster::connect().await?);
+    let state_lock = Arc::new(Mutex::new(()));
     let listener = TcpListener::bind(listen).await?;
-    println!("memshard router listening on {listen}");
+    println!("memshard router listening on {listen}; idle_secs={idle_secs}");
+    if idle_secs > 0 {
+        let cluster = cluster.clone();
+        let state_dir = cli.state_dir.clone();
+        let state_lock = state_lock.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let _guard = state_lock.lock().await;
+                let Ok(mut state) = GenerationState::load(&state_dir) else {
+                    continue;
+                };
+                if hibernate_idle(cluster.as_ref(), &mut state, idle_secs)
+                    .await
+                    .is_ok()
+                {
+                    let _ = state.save(&state_dir);
+                }
+            }
+        });
+    }
     loop {
         let (stream, _) = listener.accept().await?;
         let state_dir = cli.state_dir.clone();
         let cluster = cluster.clone();
+        let state_lock = state_lock.clone();
         tokio::spawn(async move {
-            let _ = handle(stream, &state_dir, cluster).await;
+            let _ = handle(stream, &state_dir, cluster, state_lock).await;
         });
-        let _ = &state;
     }
 }
 
@@ -32,6 +56,7 @@ async fn handle(
     mut stream: TcpStream,
     state_dir: &std::path::Path,
     cluster: Arc<LiveCluster>,
+    state_lock: Arc<Mutex<()>>,
 ) -> Result<()> {
     let mut buf = vec![0_u8; 4096];
     let n = stream.read(&mut buf).await?;
@@ -41,7 +66,7 @@ async fn handle(
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
         .unwrap_or("/");
-    let (status, body) = route(path, state_dir, cluster.as_ref()).await;
+    let (status, body) = route(path, state_dir, cluster.as_ref(), &state_lock).await;
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -54,8 +79,9 @@ async fn route(
     path: &str,
     state_dir: &std::path::Path,
     cluster: &LiveCluster,
+    state_lock: &Mutex<()>,
 ) -> (&'static str, String) {
-    match route_inner(path, state_dir, cluster).await {
+    match route_inner(path, state_dir, cluster, state_lock).await {
         Ok(body) => ("200 OK", body),
         Err(err) => {
             let msg = err.to_string();
@@ -76,11 +102,13 @@ async fn route_inner(
     path: &str,
     state_dir: &std::path::Path,
     cluster: &LiveCluster,
+    state_lock: &Mutex<()>,
 ) -> Result<String> {
     if path.starts_with("/health") {
         return Ok("{\"ok\":true}".into());
     }
-    let state = GenerationState::load(state_dir)?;
+    let _guard = state_lock.lock().await;
+    let mut state = GenerationState::load(state_dir)?;
     if path.starts_with("/tenants") {
         let names: Vec<_> = state.tenants.keys().cloned().collect();
         return Ok(serde_json::to_string(&names)?);
@@ -90,12 +118,18 @@ async fn route_inner(
     };
     let (tenant, query) = rest.split_once('/').unwrap_or((rest, ""));
     let tenant = validate_tenant_name(tenant)?;
+    if !state.tenants.contains_key(&tenant) {
+        bail!("unknown tenant {tenant}");
+    }
+    ensure_awake(cluster, &mut state, &tenant).await?;
     let record = state
         .tenants
         .get(&tenant)
+        .cloned()
         .ok_or_else(|| anyhow::anyhow!("unknown tenant {tenant}"))?;
     if query.starts_with("health") {
         guest::wait_health(cluster, &record.machine_id, &state.run_id).await?;
+        state.save(state_dir)?;
         return Ok("{\"ok\":true}".into());
     }
     if query.starts_with("query") {
@@ -103,7 +137,16 @@ async fn route_inner(
         let n = query_param(query, "n")
             .and_then(|v| v.parse().ok())
             .unwrap_or(10);
-        return guest::query_once(cluster, &record.machine_id, &q, n, &state.run_id).await;
+        let body = guest::query_once(cluster, &record.machine_id, &q, n, &state.run_id).await?;
+        if let Some(live) = state.tenants.get_mut(&tenant) {
+            live.hibernated = false;
+            live.last_query_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+        }
+        state.save(state_dir)?;
+        return Ok(body);
     }
     bail!("not found");
 }

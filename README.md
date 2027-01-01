@@ -22,7 +22,7 @@ MemShard keeps one loaded generation and starts a separate machine per tenant fr
 - `memshard down` lists, then deletes, only the resources this run created.
 - `memshard refresh` builds a new generation Point, starts replacement tenants one at a time, switches that tenant's route, then removes the old fork. Old tenants keep answering until their own route moves. The previous Point stays until `memshard down`.
 
-Idle hibernate/wake is the remaining optional step.
+- `memshard serve --idle-secs 120` hibernates idle tenant VMs with the virtax SDK and wakes them on the next query. After wake, guest wall-clock time can jump forward by the sleep duration; monotonic timers used by health checks and query timeouts do not have to jump with it.
 
 ## How MemShard uses virtax
 
@@ -155,7 +155,8 @@ These steps were used for the passing kill-test. They install a cluster; MemShar
 - `memshard bench` needs at least two tenants so the cross-tenant probe has a target.
 - Fair cold still pays VM boot plus loading the prebuilt index into RAM. It does not include dataset generation.
 - Refresh needs room for the old tenants plus one extra VM (loader, then one replacement). It does not start every new tenant before removing the old ones.
-- Idle hibernate is not finished yet.
+- Hibernate/wake is wired to the official SDK. This tree has not re-measured wake latency on a live cluster.
+- After hibernate, do not trust guest wall-clock time. MemShard health and query paths wait on monotonic timeouts.
 - This tree's unit tests do not replace a live cluster run of `memshard bench`.
 
 ## License

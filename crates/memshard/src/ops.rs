@@ -36,7 +36,9 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Command::Serve { listen } => crate::router::serve(&cli, listen).await,
+        Command::Serve { listen, idle_secs } => {
+            crate::router::serve(&cli, listen, *idle_secs).await
+        }
         Command::Status => status(&cli).await,
         Command::Down { list_only } => down(&cli, *list_only).await,
         Command::Bench { .. } => crate::bench::run(&cli).await,
@@ -264,7 +266,76 @@ pub async fn start_tenant(
         boot_disk_id: boot.id,
         generation: state.generation,
         ready: true,
+        hibernated: false,
+        last_query_unix: now_unix(),
     })
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+pub async fn ensure_awake(
+    cluster: &dyn ClusterApi,
+    state: &mut GenerationState,
+    tenant: &str,
+) -> Result<()> {
+    let record = state
+        .tenants
+        .get(tenant)
+        .cloned()
+        .with_context(|| format!("unknown tenant {tenant}"))?;
+    let phase = cluster
+        .get_machine(&record.machine_id)
+        .await
+        .map(|m| m.phase)
+        .unwrap_or_default();
+    if record.hibernated || phase == "hibernated" {
+        cluster
+            .wake_machine(&record.machine_id, &state.run_id)
+            .await?;
+        guest::wait_health(cluster, &record.machine_id, &state.run_id).await?;
+        if let Some(live) = state.tenants.get_mut(tenant) {
+            live.hibernated = false;
+        }
+    }
+    Ok(())
+}
+
+pub async fn hibernate_idle(
+    cluster: &dyn ClusterApi,
+    state: &mut GenerationState,
+    idle_secs: u64,
+) -> Result<usize> {
+    if idle_secs == 0 {
+        return Ok(0);
+    }
+    let now = now_unix();
+    let mut n = 0;
+    let names: Vec<String> = state.tenants.keys().cloned().collect();
+    for name in names {
+        let Some(record) = state.tenants.get(&name).cloned() else {
+            continue;
+        };
+        if record.hibernated {
+            continue;
+        }
+        if record.last_query_unix == 0 || now.saturating_sub(record.last_query_unix) < idle_secs {
+            continue;
+        }
+        cluster
+            .hibernate_machine(&record.machine_id, &state.run_id)
+            .await?;
+        if let Some(live) = state.tenants.get_mut(&name) {
+            live.hibernated = true;
+        }
+        n += 1;
+        println!("tenant {name} hibernated after {idle_secs}s idle");
+    }
+    Ok(n)
 }
 
 async fn tenant_rm(cli: &Cli, name: &str) -> Result<()> {
@@ -309,13 +380,21 @@ async fn tenant_ls(cli: &Cli) -> Result<()> {
 
 pub async fn query_tenant(cli: &Cli, tenant: &str, q: &str, n: u32) -> Result<String> {
     let tenant = validate_tenant_name(tenant)?;
-    let state = GenerationState::load(&cli.state_dir)?;
+    let mut state = GenerationState::load(&cli.state_dir)?;
+    let cluster = connect_live().await?;
+    ensure_awake(cluster.as_ref(), &mut state, &tenant).await?;
     let record = state
         .tenants
         .get(&tenant)
+        .cloned()
         .with_context(|| format!("unknown tenant {tenant}"))?;
-    let cluster = connect_live().await?;
-    guest::query_once(cluster.as_ref(), &record.machine_id, q, n, &state.run_id).await
+    let body = guest::query_once(cluster.as_ref(), &record.machine_id, q, n, &state.run_id).await?;
+    if let Some(live) = state.tenants.get_mut(&tenant) {
+        live.last_query_unix = now_unix();
+        live.hibernated = false;
+    }
+    state.save(&cli.state_dir)?;
+    Ok(body)
 }
 
 async fn status(cli: &Cli) -> Result<()> {
@@ -335,7 +414,10 @@ async fn status(cli: &Cli) -> Result<()> {
             .await
             .map(|m| m.phase)
             .unwrap_or_else(|_| "missing".into());
-        println!("  {}  {}  {phase}", tenant.name, tenant.machine_id);
+        println!(
+            "  {}  {}  {phase}  hibernated={}",
+            tenant.name, tenant.machine_id, tenant.hibernated
+        );
     }
     let nodes = cluster.nodes().await?;
     for node in nodes.iter().filter(|n| n.kind == "worker") {

@@ -166,6 +166,8 @@ fn live_deletes_are_guarded_by_assert_owned() {
     let src = read("live.rs");
     for name in [
         "stop_machine",
+        "hibernate_machine",
+        "wake_machine",
         "remove_machine",
         "remove_point",
         "remove_disk",

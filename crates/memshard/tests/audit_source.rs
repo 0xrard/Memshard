@@ -28,6 +28,8 @@ fn live_ops_go_through_owned_cluster_api() {
     assert!(ops.contains("LiveCluster::connect"));
     assert!(ops.contains("cleanup_run"));
     assert!(ops.contains("egress_nothing: true"));
+    assert!(ops.contains("wake_machine"));
+    assert!(ops.contains("hibernate_machine"));
 }
 
 #[test]

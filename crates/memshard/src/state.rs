@@ -16,6 +16,10 @@ pub struct TenantRecord {
     pub boot_disk_id: String,
     pub generation: u32,
     pub ready: bool,
+    #[serde(default)]
+    pub hibernated: bool,
+    #[serde(default)]
+    pub last_query_unix: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

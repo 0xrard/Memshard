@@ -144,6 +144,8 @@ pub trait ClusterApi: Send + Sync {
     ) -> Result<(i32, String)>;
 
     async fn stop_machine(&self, id: &str, run_id: &str) -> Result<()>;
+    async fn hibernate_machine(&self, id: &str, run_id: &str) -> Result<()>;
+    async fn wake_machine(&self, id: &str, run_id: &str) -> Result<()>;
     async fn remove_machine(&self, id: &str, run_id: &str) -> Result<()>;
     async fn remove_point(&self, id: &str, run_id: &str) -> Result<()>;
     async fn remove_disk(&self, id: &str, run_id: &str) -> Result<()>;
@@ -305,6 +307,12 @@ impl ClusterApi for DryRunCluster {
 
     async fn stop_machine(&self, id: &str, _run_id: &str) -> Result<()> {
         self.refuse_mutation(&format!("stop_machine {id}"))
+    }
+    async fn hibernate_machine(&self, id: &str, _run_id: &str) -> Result<()> {
+        self.refuse_mutation(&format!("hibernate_machine {id}"))
+    }
+    async fn wake_machine(&self, id: &str, _run_id: &str) -> Result<()> {
+        self.refuse_mutation(&format!("wake_machine {id}"))
     }
     async fn remove_machine(&self, id: &str, _run_id: &str) -> Result<()> {
         self.refuse_mutation(&format!("remove_machine {id}"))
