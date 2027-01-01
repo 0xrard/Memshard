@@ -7,6 +7,7 @@ pub mod bench;
 pub mod cli;
 pub mod dry;
 pub mod guest;
+pub mod inflight;
 pub mod measure;
 pub mod ops;
 pub mod refresh;

@@ -60,10 +60,45 @@ impl GenerationState {
         fs::create_dir_all(state_dir)
             .with_context(|| format!("create state dir {}", state_dir.display()))?;
         let path = Self::path(state_dir);
-        let tmp = state_dir.join("state.json.tmp");
-        fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        fs::rename(&tmp, &path)?;
+        let tmp = state_dir.join(format!(
+            "state.json.tmp.{}.{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let bytes = serde_json::to_vec_pretty(self)?;
+        {
+            use std::io::Write;
+            let mut file =
+                fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+        }
+        fs::rename(&tmp, &path)
+            .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
         Ok(())
+    }
+
+    /// Apply only hibernation and last-query fields onto the current on-disk
+    /// state. Never writes a stale tenant/machine snapshot over a newer refresh.
+    pub fn merge_runtime_fields(
+        state_dir: &Path,
+        hibernated: &BTreeMap<String, bool>,
+        last_query: &BTreeMap<String, u64>,
+    ) -> Result<Self> {
+        let mut fresh = Self::load(state_dir)?;
+        for (name, tenant) in fresh.tenants.iter_mut() {
+            if let Some(flag) = hibernated.get(name) {
+                tenant.hibernated = *flag;
+            }
+            if let Some(ts) = last_query.get(name) {
+                tenant.last_query_unix = tenant.last_query_unix.max(*ts);
+            }
+        }
+        fresh.save(state_dir)?;
+        Ok(fresh)
     }
 }
 
@@ -112,5 +147,86 @@ mod tests {
         let loaded = GenerationState::load(dir.path()).unwrap();
         assert_eq!(loaded.run_id, "testrun1");
         assert_eq!(loaded.generation, 1);
+    }
+
+    #[test]
+    fn state_write_is_atomic_tmp_then_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = GenerationState {
+            run_id: "testrun1".into(),
+            generation: 1,
+            point_id: "pt_1".into(),
+            point_name: "ms-testrun1-point-g1".into(),
+            dataset_bytes: 1024,
+            memory_gib: 4,
+            cpus: 2,
+            image: "debian".into(),
+            loaded_rss_kb: 10,
+            loaded_vm_bytes: 20,
+            index_disk_id: None,
+            tenants: BTreeMap::new(),
+        };
+        state.save(dir.path()).unwrap();
+        state.generation = 2;
+        state.point_id = "pt_2".into();
+        state.save(dir.path()).unwrap();
+        let loaded = GenerationState::load(dir.path()).unwrap();
+        assert_eq!(loaded.generation, 2);
+        assert_eq!(loaded.point_id, "pt_2");
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "tmp files left behind: {leftovers:?}");
+        let raw = fs::read_to_string(GenerationState::path(dir.path())).unwrap();
+        assert!(raw.contains("\"generation\": 2"));
+    }
+
+    #[test]
+    fn merge_runtime_fields_does_not_restore_stale_machine_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tenants = BTreeMap::new();
+        tenants.insert(
+            "alpha".into(),
+            TenantRecord {
+                name: "alpha".into(),
+                machine_id: "m-new".into(),
+                machine_name: "ms-testrun1-t-alpha-g2".into(),
+                network_id: "n-new".into(),
+                boot_disk_id: "d-new".into(),
+                generation: 2,
+                ready: true,
+                hibernated: false,
+                last_query_unix: 10,
+            },
+        );
+        let state = GenerationState {
+            run_id: "testrun1".into(),
+            generation: 2,
+            point_id: "pt_2".into(),
+            point_name: "ms-testrun1-point-g2".into(),
+            dataset_bytes: 1024,
+            memory_gib: 4,
+            cpus: 2,
+            image: "debian".into(),
+            loaded_rss_kb: 10,
+            loaded_vm_bytes: 20,
+            index_disk_id: None,
+            tenants,
+        };
+        state.save(dir.path()).unwrap();
+        let mut hibernated = BTreeMap::new();
+        hibernated.insert("alpha".into(), true);
+        let mut last_query = BTreeMap::new();
+        last_query.insert("alpha".into(), 50);
+        let merged =
+            GenerationState::merge_runtime_fields(dir.path(), &hibernated, &last_query).unwrap();
+        let tenant = merged.tenants.get("alpha").unwrap();
+        assert_eq!(tenant.machine_id, "m-new");
+        assert_eq!(tenant.generation, 2);
+        assert!(tenant.hibernated);
+        assert_eq!(tenant.last_query_unix, 50);
     }
 }

@@ -1,6 +1,8 @@
 //! Small HTTP router. Queries are forwarded by exec into the tenant VM so the
 //! guest server can stay bound to localhost. Idle tenants hibernate; a query wakes them.
+//! last_query times stay in memory. The router never writes a stale state snapshot.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,31 +14,56 @@ use tokio::sync::Mutex;
 
 use crate::cli::Cli;
 use crate::guest;
+use crate::inflight;
 use crate::ops::{ensure_awake, hibernate_idle};
 use crate::state::{validate_tenant_name, GenerationState};
+
+struct Shared {
+    last_query: Mutex<BTreeMap<String, u64>>,
+    inflight: Mutex<BTreeMap<String, u32>>,
+    warm_health_secs: u64,
+}
 
 pub async fn serve(cli: &Cli, listen: &str, idle_secs: u64) -> Result<()> {
     let _ = GenerationState::load(&cli.state_dir)?;
     let cluster = Arc::new(LiveCluster::connect().await?);
-    let state_lock = Arc::new(Mutex::new(()));
+    let shared = Arc::new(Shared {
+        last_query: Mutex::new(BTreeMap::new()),
+        inflight: Mutex::new(BTreeMap::new()),
+        warm_health_secs: cli.warm_health_secs,
+    });
+    inflight::store(&cli.state_dir, &BTreeMap::new())?;
     let listener = TcpListener::bind(listen).await?;
     println!("memshard router listening on {listen}; idle_secs={idle_secs}");
     if idle_secs > 0 {
         let cluster = cluster.clone();
         let state_dir = cli.state_dir.clone();
-        let state_lock = state_lock.clone();
+        let shared = shared.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(5)).await;
-                let _guard = state_lock.lock().await;
                 let Ok(mut state) = GenerationState::load(&state_dir) else {
                     continue;
                 };
+                {
+                    let last = shared.last_query.lock().await;
+                    for (name, ts) in last.iter() {
+                        if let Some(tenant) = state.tenants.get_mut(name) {
+                            tenant.last_query_unix = tenant.last_query_unix.max(*ts);
+                        }
+                    }
+                }
                 if hibernate_idle(cluster.as_ref(), &mut state, idle_secs)
                     .await
                     .is_ok()
                 {
-                    let _ = state.save(&state_dir);
+                    let hibernated: BTreeMap<_, _> = state
+                        .tenants
+                        .iter()
+                        .map(|(name, tenant)| (name.clone(), tenant.hibernated))
+                        .collect();
+                    let last = shared.last_query.lock().await.clone();
+                    let _ = GenerationState::merge_runtime_fields(&state_dir, &hibernated, &last);
                 }
             }
         });
@@ -45,9 +72,9 @@ pub async fn serve(cli: &Cli, listen: &str, idle_secs: u64) -> Result<()> {
         let (stream, _) = listener.accept().await?;
         let state_dir = cli.state_dir.clone();
         let cluster = cluster.clone();
-        let state_lock = state_lock.clone();
+        let shared = shared.clone();
         tokio::spawn(async move {
-            let _ = handle(stream, &state_dir, cluster, state_lock).await;
+            let _ = handle(stream, &state_dir, cluster, shared).await;
         });
     }
 }
@@ -56,7 +83,7 @@ async fn handle(
     mut stream: TcpStream,
     state_dir: &std::path::Path,
     cluster: Arc<LiveCluster>,
-    state_lock: Arc<Mutex<()>>,
+    shared: Arc<Shared>,
 ) -> Result<()> {
     let mut buf = vec![0_u8; 4096];
     let n = stream.read(&mut buf).await?;
@@ -66,7 +93,7 @@ async fn handle(
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
         .unwrap_or("/");
-    let (status, body) = route(path, state_dir, cluster.as_ref(), &state_lock).await;
+    let (status, body) = route(path, state_dir, cluster.as_ref(), &shared).await;
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -79,12 +106,12 @@ async fn route(
     path: &str,
     state_dir: &std::path::Path,
     cluster: &LiveCluster,
-    state_lock: &Mutex<()>,
+    shared: &Shared,
 ) -> (&'static str, String) {
-    match route_inner(path, state_dir, cluster, state_lock).await {
+    match route_with_retry(path, state_dir, cluster, shared).await {
         Ok(body) => ("200 OK", body),
         Err(err) => {
-            let msg = err.to_string();
+            let msg = redact_error(&err.to_string());
             let status = if msg.contains("not found") || msg.contains("unknown tenant") {
                 "404 Not Found"
             } else {
@@ -98,16 +125,62 @@ async fn route(
     }
 }
 
+pub fn redact_error(msg: &str) -> String {
+    memshard_killtest::connect::redact(msg)
+}
+
+async fn route_with_retry(
+    path: &str,
+    state_dir: &std::path::Path,
+    cluster: &LiveCluster,
+    shared: &Shared,
+) -> Result<String> {
+    match route_inner(path, state_dir, cluster, shared).await {
+        Ok(body) => Ok(body),
+        Err(err) if machine_disappeared(&err.to_string()) => {
+            route_inner(path, state_dir, cluster, shared).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn machine_disappeared(msg: &str) -> bool {
+    let lower = msg.to_lowercase();
+    lower.contains("missing")
+        || lower.contains("not found")
+        || lower.contains("no such machine")
+        || lower.contains("unknown machine")
+}
+
+async fn bump_inflight(
+    state_dir: &std::path::Path,
+    shared: &Shared,
+    machine_id: &str,
+    delta: i32,
+) -> Result<()> {
+    let mut counts = shared.inflight.lock().await;
+    let entry = counts.entry(machine_id.to_owned()).or_insert(0);
+    if delta >= 0 {
+        *entry = entry.saturating_add(delta as u32);
+    } else {
+        *entry = entry.saturating_sub((-delta) as u32);
+    }
+    if *entry == 0 {
+        counts.remove(machine_id);
+    }
+    inflight::store(state_dir, &counts)
+}
+
 async fn route_inner(
     path: &str,
     state_dir: &std::path::Path,
     cluster: &LiveCluster,
-    state_lock: &Mutex<()>,
+    shared: &Shared,
 ) -> Result<String> {
     if path.starts_with("/health") {
         return Ok("{\"ok\":true}".into());
     }
-    let _guard = state_lock.lock().await;
+    // Always reload so a refresh that rewrote state.json is visible immediately.
     let mut state = GenerationState::load(state_dir)?;
     if path.starts_with("/tenants") {
         let names: Vec<_> = state.tenants.keys().cloned().collect();
@@ -122,14 +195,47 @@ async fn route_inner(
         bail!("unknown tenant {tenant}");
     }
     ensure_awake(cluster, &mut state, &tenant).await?;
+    if state
+        .tenants
+        .get(&tenant)
+        .map(|t| !t.hibernated)
+        .unwrap_or(false)
+    {
+        let mut hibernated = BTreeMap::new();
+        hibernated.insert(tenant.clone(), false);
+        let last = shared.last_query.lock().await.clone();
+        let _ = GenerationState::merge_runtime_fields(state_dir, &hibernated, &last);
+        state = GenerationState::load(state_dir)?;
+    }
     let record = state
         .tenants
         .get(&tenant)
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("unknown tenant {tenant}"))?;
+    bump_inflight(state_dir, shared, &record.machine_id, 1).await?;
+    let result =
+        serve_tenant_request(query, cluster, &state, &record, shared.warm_health_secs).await;
+    let _ = bump_inflight(state_dir, shared, &record.machine_id, -1).await;
+    let body = result?;
+    if query.starts_with("query") || query.starts_with("health") {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        shared.last_query.lock().await.insert(tenant, now);
+    }
+    Ok(body)
+}
+
+async fn serve_tenant_request(
+    query: &str,
+    cluster: &LiveCluster,
+    state: &GenerationState,
+    record: &crate::state::TenantRecord,
+    warm_health_secs: u64,
+) -> Result<String> {
     if query.starts_with("health") {
-        guest::wait_health(cluster, &record.machine_id, &state.run_id).await?;
-        state.save(state_dir)?;
+        guest::wait_health(cluster, &record.machine_id, &state.run_id, warm_health_secs).await?;
         return Ok("{\"ok\":true}".into());
     }
     if query.starts_with("query") {
@@ -137,16 +243,15 @@ async fn route_inner(
         let n = query_param(query, "n")
             .and_then(|v| v.parse().ok())
             .unwrap_or(10);
-        let body = guest::query_once(cluster, &record.machine_id, &q, n, &state.run_id).await?;
-        if let Some(live) = state.tenants.get_mut(&tenant) {
-            live.hibernated = false;
-            live.last_query_unix = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-        }
-        state.save(state_dir)?;
-        return Ok(body);
+        return guest::query_once(
+            cluster,
+            &record.machine_id,
+            &q,
+            n,
+            &state.run_id,
+            warm_health_secs,
+        )
+        .await;
     }
     bail!("not found");
 }
@@ -191,5 +296,12 @@ mod tests {
             Some("alpha")
         );
         assert_eq!(query_param("query?q=a%20b", "q").as_deref(), Some("a b"));
+    }
+
+    #[test]
+    fn retry_detects_a_disappeared_machine() {
+        assert!(machine_disappeared("missing machine m-old"));
+        assert!(machine_disappeared("No such machine"));
+        assert!(!machine_disappeared("query failed: timeout"));
     }
 }
