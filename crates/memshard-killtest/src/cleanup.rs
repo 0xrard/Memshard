@@ -3,12 +3,15 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Result};
 
 use crate::cluster::ClusterApi;
 use crate::config::validate_run_id;
 use crate::ownership::belongs_to_run;
+
+const DELETE_RETRIES: u32 = 3;
 
 #[derive(Debug, Default, Clone)]
 pub struct Listed {
@@ -74,45 +77,96 @@ pub async fn list_owned(cluster: &dyn ClusterApi, run_id: &str) -> Result<Listed
     Ok(listed)
 }
 
+async fn retry_op<F, Fut>(label: &str, mut op: F, errors: &mut Vec<String>)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let mut last = None;
+    for attempt in 1..=DELETE_RETRIES {
+        match op().await {
+            Ok(()) => return,
+            Err(err) => {
+                last = Some(format!("{label} attempt {attempt}: {err:#}"));
+                if attempt < DELETE_RETRIES {
+                    tokio::time::sleep(Duration::from_millis(50 * u64::from(attempt))).await;
+                }
+            }
+        }
+    }
+    if let Some(msg) = last {
+        errors.push(msg);
+    }
+}
+
 /// List owned resources, then delete them. Foreign resources are never touched.
+/// A delete pass tries every resource, retries each failure a bounded number of
+/// times, then re-lists. Leftover owned resources are an error.
 pub async fn cleanup_run(cluster: &dyn ClusterApi, run_id: &str, delete: bool) -> Result<Listed> {
     let listed = list_owned(cluster, run_id).await?;
     print!("{}", listed.render(run_id));
     if !delete {
         return Ok(listed);
     }
+    let mut errors = Vec::new();
     for (id, _) in &listed.machines {
-        cluster
-            .stop_machine(id, run_id)
-            .await
-            .with_context(|| format!("stop machine {id}"))?;
-        cluster
-            .remove_machine(id, run_id)
-            .await
-            .with_context(|| format!("remove machine {id}"))?;
+        retry_op(
+            &format!("stop machine {id}"),
+            || cluster.stop_machine(id, run_id),
+            &mut errors,
+        )
+        .await;
+        retry_op(
+            &format!("remove machine {id}"),
+            || cluster.remove_machine(id, run_id),
+            &mut errors,
+        )
+        .await;
     }
     for (id, _) in &listed.points {
-        cluster
-            .remove_point(id, run_id)
-            .await
-            .with_context(|| format!("remove point {id}"))?;
+        retry_op(
+            &format!("remove point {id}"),
+            || cluster.remove_point(id, run_id),
+            &mut errors,
+        )
+        .await;
     }
-    // Disks first left after machine removal, then networks.
+    // Disks left after machine removal, then networks.
     let leftover = list_owned(cluster, run_id).await?;
     for (id, _) in &leftover.disks {
-        if let Err(err) = cluster.remove_disk(id, run_id).await {
-            eprintln!("disk {id} not removed yet: {err:#}");
-        }
+        retry_op(
+            &format!("remove disk {id}"),
+            || cluster.remove_disk(id, run_id),
+            &mut errors,
+        )
+        .await;
     }
     let leftover = list_owned(cluster, run_id).await?;
     for (id, _) in &leftover.networks {
-        cluster
-            .remove_network(id, run_id)
-            .await
-            .with_context(|| format!("remove network {id}"))?;
+        retry_op(
+            &format!("remove network {id}"),
+            || cluster.remove_network(id, run_id),
+            &mut errors,
+        )
+        .await;
     }
     let remaining = list_owned(cluster, run_id).await?;
     print!("After cleanup:\n{}", remaining.render(run_id));
+    if !remaining.is_empty() {
+        let mut msg = format!(
+            "cleanup left resources for run id {run_id}:\n{}",
+            remaining.render(run_id)
+        );
+        if !errors.is_empty() {
+            msg.push_str(&errors.join("; "));
+        }
+        bail!("{msg}");
+    }
+    if !errors.is_empty() {
+        // Resources are gone; leftover error strings are informational only
+        // when a later retry or a dependent delete finished the job.
+        eprintln!("cleanup recovered after errors: {}", errors.join("; "));
+    }
     Ok(remaining)
 }
 
@@ -189,6 +243,8 @@ mod tests {
         disks: Mutex<Vec<DiskInfo>>,
         networks: Mutex<Vec<NetworkInfo>>,
         log: Mutex<Vec<String>>,
+        fail_disk: Mutex<bool>,
+        fail_stop: Mutex<Option<String>>,
     }
 
     fn labels(run: &str) -> BTreeMap<String, String> {
@@ -204,6 +260,15 @@ mod tests {
                 MachineInfo {
                     id: "m-ours".into(),
                     name: "ms-testrun1-loader".into(),
+                    labels: labels("testrun1"),
+                    phase: "running".into(),
+                    worker: None,
+                    addresses: vec![],
+                    memory_bytes: 1,
+                },
+                MachineInfo {
+                    id: "m-second".into(),
+                    name: "ms-testrun1-cold".into(),
                     labels: labels("testrun1"),
                     phase: "running".into(),
                     worker: None,
@@ -395,6 +460,9 @@ mod tests {
             )
             .map_err(anyhow::Error::msg)?;
             self.log(format!("stop {id}"));
+            if self.fail_stop.lock().unwrap().as_deref() == Some(id) {
+                anyhow::bail!("stop failed for {id}");
+            }
             Ok(())
         }
         async fn remove_machine(&self, id: &str, run_id: &str) -> anyhow::Result<()> {
@@ -408,6 +476,9 @@ mod tests {
             )
             .map_err(anyhow::Error::msg)?;
             self.log(format!("remove_machine {id}"));
+            if self.fail_stop.lock().unwrap().as_deref() == Some(id) {
+                anyhow::bail!("remove failed for {id}");
+            }
             self.machines.lock().unwrap().retain(|m| m.id != id);
             Ok(())
         }
@@ -436,6 +507,9 @@ mod tests {
             )
             .map_err(anyhow::Error::msg)?;
             self.log(format!("remove_disk {id}"));
+            if *self.fail_disk.lock().unwrap() {
+                anyhow::bail!("disk {id} is still held");
+            }
             self.disks.lock().unwrap().retain(|d| d.id != id);
             Ok(())
         }
@@ -459,7 +533,7 @@ mod tests {
     async fn cleanup_lists_then_deletes_only_owned_resources() {
         let fake = FakeCluster::seeded();
         let remaining = cleanup_run(&fake, "testrun1", true).await.unwrap();
-        assert!(remaining.machines.iter().all(|(id, _)| id != "m-foreign"));
+        assert!(remaining.is_empty());
         let machines = fake.machines.lock().unwrap().clone();
         assert_eq!(machines.len(), 1);
         assert_eq!(machines[0].id, "m-foreign");
@@ -477,7 +551,7 @@ mod tests {
     async fn list_only_deletes_nothing() {
         let fake = FakeCluster::seeded();
         cleanup_run(&fake, "testrun1", false).await.unwrap();
-        assert_eq!(fake.machines.lock().unwrap().len(), 2);
+        assert_eq!(fake.machines.lock().unwrap().len(), 3);
         assert!(fake
             .log
             .lock()
@@ -498,5 +572,32 @@ mod tests {
         assert!(fake.points.lock().unwrap().is_empty());
         assert!(fake.disks.lock().unwrap().is_empty());
         assert!(fake.networks.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn leftover_disk_makes_cleanup_fail() {
+        let fake = FakeCluster::seeded();
+        *fake.fail_disk.lock().unwrap() = true;
+        let err = cleanup_run(&fake, "testrun1", true).await.unwrap_err();
+        assert!(err.to_string().contains("cleanup left resources"));
+        assert!(!fake.disks.lock().unwrap().is_empty());
+        let log = fake.log.lock().unwrap().clone();
+        assert!(log.iter().filter(|e| e.starts_with("remove_disk")).count() >= 3);
+    }
+
+    #[tokio::test]
+    async fn one_failed_machine_does_not_skip_the_rest() {
+        let fake = FakeCluster::seeded();
+        *fake.fail_stop.lock().unwrap() = Some("m-ours".into());
+        let err = cleanup_run(&fake, "testrun1", true).await.unwrap_err();
+        assert!(err.to_string().contains("cleanup left resources"));
+        let log = fake.log.lock().unwrap().clone();
+        assert!(log.iter().any(|e| e == "stop m-ours"));
+        assert!(log.iter().any(|e| e == "stop m-second"));
+        assert!(log.iter().any(|e| e == "remove_machine m-second"));
+        let machines = fake.machines.lock().unwrap().clone();
+        assert!(machines.iter().any(|m| m.id == "m-ours"));
+        assert!(machines.iter().all(|m| m.id != "m-second"));
+        assert!(machines.iter().any(|m| m.id == "m-foreign"));
     }
 }

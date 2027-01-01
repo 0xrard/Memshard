@@ -21,6 +21,10 @@ pub const DEFAULT_IMAGE: &str = "docker.io/library/debian:bookworm-slim";
 pub const GUEST_BIN_IN_GUEST: &str = "/usr/local/bin/memshard-guest";
 pub const GUEST_DATA_DIR: &str = "/var/lib/memshard";
 pub const QUERY_PORT: u16 = 18080;
+/// Extra machines created during isolation: one canary and two same-network peers.
+pub const ISOLATION_EXTRA_GIB: u64 = 3;
+/// Capacity margin over the allocated peak, as a percent.
+pub const CAPACITY_MARGIN_PERCENT: u64 = 20;
 
 #[derive(Parser, Debug, Clone)]
 #[command(
@@ -230,6 +234,42 @@ pub fn name_prefix(run_id: &str) -> String {
     format!("{NAME_PREFIX}{run_id}-")
 }
 
+/// Allocated peak: loader + cold VM + N forks, plus isolation extras, plus margin.
+pub fn expected_peak_bytes(config: &RunConfig) -> u64 {
+    let gib = 1024 * 1024 * 1024;
+    let machines = config.memory_gib * (2 + u64::from(config.forks)) + ISOLATION_EXTRA_GIB;
+    let base = machines.saturating_mul(gib);
+    base.saturating_add(base.saturating_mul(CAPACITY_MARGIN_PERCENT) / 100)
+}
+
+/// Sum of worker free memory (`memory_total - memory_in_use`, or `memory_given`).
+pub fn worker_free_bytes(nodes: &[crate::cluster::NodeMemory]) -> Result<u64> {
+    let mut free = 0_u64;
+    let mut workers = 0_u32;
+    for node in nodes.iter().filter(|n| n.kind == "worker") {
+        let Some(total) = node.memory_total else {
+            bail!(
+                "worker {} did not report memory_total; refusing to start",
+                node.name
+            );
+        };
+        let used = match (node.memory_in_use, node.memory_given) {
+            (Some(used), _) => used,
+            (None, Some(given)) => given,
+            (None, None) => bail!(
+                "worker {} did not report memory_in_use or memory_given; refusing to start",
+                node.name
+            ),
+        };
+        free = free.saturating_add(total.saturating_sub(used));
+        workers += 1;
+    }
+    if workers == 0 {
+        bail!("cluster reported no workers; refusing to start");
+    }
+    Ok(free)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,5 +321,27 @@ mod tests {
         let mut f = flags();
         f.deadline_secs = DEFAULT_DEADLINE_SECS + 1;
         assert!(RunConfig::from_flags(f, false).is_err());
+    }
+
+    #[test]
+    fn default_peak_includes_loader_cold_forks_and_margin() {
+        let cfg = RunConfig::from_flags(flags(), false).unwrap();
+        let gib = 1024 * 1024 * 1024;
+        // 6 GiB * (loader + cold + 6 forks) + 3 GiB isolation extras = 51 GiB, plus 20%.
+        let base = (6 * 8 + 3) * gib;
+        assert_eq!(expected_peak_bytes(&cfg), base + base / 5);
+    }
+
+    #[test]
+    fn worker_free_bytes_sums_workers() {
+        let nodes = vec![crate::cluster::NodeMemory {
+            name: "w1".into(),
+            address: "10.0.0.1".into(),
+            kind: "worker".into(),
+            memory_in_use: Some(2),
+            memory_given: Some(2),
+            memory_total: Some(10),
+        }];
+        assert_eq!(worker_free_bytes(&nodes).unwrap(), 8);
     }
 }

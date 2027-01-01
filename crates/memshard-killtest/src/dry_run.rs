@@ -3,8 +3,9 @@
 
 use anyhow::Result;
 
-use crate::cluster::ClusterApi;
+use crate::cluster::{ClusterApi, DryRunCluster};
 use crate::config::RunConfig;
+use crate::connect;
 use crate::plan;
 
 /// Print the plan. Creates nothing and opens no virtax connection.
@@ -13,13 +14,22 @@ pub fn print_plan(config: &RunConfig) -> Result<()> {
     Ok(())
 }
 
-/// Dry-run path used by tests: print the plan and never call `cluster`.
-/// Production dry-run does not construct a cluster at all.
-pub async fn dry_run_with_probe(config: &RunConfig, probe: &dyn ClusterApi) -> Result<()> {
+/// Production dry-run entry used by both `dry-run` and `run --dry-run`.
+/// A recording probe is constructed so any accidental cluster call is visible.
+pub fn execute(config: &RunConfig) -> Result<()> {
+    execute_with_probe(config, &DryRunCluster::new())
+}
+
+/// Same path as [`execute`], with a caller-supplied probe for tests.
+pub fn execute_with_probe(config: &RunConfig, probe: &dyn ClusterApi) -> Result<()> {
     if !config.dry_run {
-        anyhow::bail!("dry_run_with_probe requires a dry-run config");
+        anyhow::bail!("dry-run execute requires a dry-run config");
     }
+    let before = connect::client_open_attempts();
     print_plan(config)?;
+    if connect::client_open_attempts() != before {
+        anyhow::bail!("dry-run opened a virtax client");
+    }
     if probe.mutations() != 0 {
         anyhow::bail!("dry-run mutated the cluster");
     }
@@ -60,12 +70,15 @@ mod tests {
         .unwrap()
     }
 
-    #[tokio::test]
-    async fn dry_run_makes_no_mutating_calls() {
+    #[test]
+    fn dry_run_execute_makes_no_mutating_calls() {
+        let before = crate::connect::client_open_attempts();
         let probe = DryRunCluster::new();
-        dry_run_with_probe(&config(), &probe).await.unwrap();
+        execute_with_probe(&config(), &probe).unwrap();
+        execute(&config()).unwrap();
         assert_eq!(probe.mutations(), 0);
         assert!(probe.calls().is_empty());
+        assert_eq!(crate::connect::client_open_attempts(), before);
     }
 
     #[tokio::test]

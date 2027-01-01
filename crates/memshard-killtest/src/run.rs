@@ -62,13 +62,25 @@ pub async fn run_live(config: RunConfig) -> Result<Verdict> {
     // a cancelled future (SIGINT/SIGTERM). Disarm only after cleanup succeeds
     // so Drop can retry if this pass fails.
     match cleanup_run(cluster.as_ref(), &config.run_id, true).await {
-        Ok(_) => guard.disarm(),
-        Err(err) => eprintln!(
-            "cleanup after run: {}",
-            connect::redact(&format!("{err:#}"))
-        ),
+        Ok(remaining) if remaining.is_empty() => {
+            guard.disarm();
+            result
+        }
+        Ok(remaining) => {
+            eprintln!(
+                "cleanup after run left resources:\n{}",
+                remaining.render(&config.run_id)
+            );
+            bail!("cleanup left resources for run id {}", config.run_id);
+        }
+        Err(err) => {
+            eprintln!(
+                "cleanup after run: {}",
+                connect::redact(&format!("{err:#}"))
+            );
+            Err(err)
+        }
     }
-    result
 }
 
 async fn run_live_inner(cluster: &dyn ClusterApi, config: &RunConfig) -> Result<Verdict> {
@@ -84,6 +96,7 @@ async fn run_live_inner(cluster: &dyn ClusterApi, config: &RunConfig) -> Result<
 
     println!("cluster: {}", cluster.version().await?);
     let before_nodes = cluster.nodes().await?;
+    require_free_capacity(&before_nodes, config)?;
     let before_used = sum_worker_in_use(&before_nodes);
     let before_totals = cluster.totals_memory_used().await.unwrap_or(0);
 
@@ -783,7 +796,7 @@ async fn isolation_suite(
             probe(
                 cluster,
                 &probe_from.id,
-                &format!("{}:80", svc.at),
+                &host_service_target(&svc.at),
                 "host-service",
                 &format!("host service {}", svc.name),
                 &config.run_id,
@@ -860,7 +873,7 @@ async fn probe(
     let result = if code == 0 {
         parse_probe(&out)
     } else {
-        Reachability::Blocked
+        Reachability::Unknown
     };
     Ok(IsolationRow {
         target: addr.to_owned(),
@@ -880,7 +893,51 @@ fn parse_probe(out: &str) -> Reachability {
             };
         }
     }
-    Reachability::Blocked
+    Reachability::Unknown
+}
+
+/// Build a TCP probe target from a host-service `at` value.
+/// If `at` already includes a port, keep it. Otherwise use port 80.
+pub fn host_service_target(at: &str) -> String {
+    let at = at.trim();
+    if at.is_empty() {
+        return at.to_owned();
+    }
+    if at.parse::<std::net::SocketAddr>().is_ok() {
+        return at.to_owned();
+    }
+    if let Ok(ip) = at.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => format!("{v4}:80"),
+            std::net::IpAddr::V6(v6) => format!("[{v6}]:80"),
+        };
+    }
+    if let Some(rest) = at.strip_prefix('[') {
+        if rest.contains("]:") {
+            return at.to_owned();
+        }
+        if at.ends_with(']') {
+            return format!("{at}:80");
+        }
+    }
+    if let Some((host, port)) = at.rsplit_once(':') {
+        if !host.is_empty() && !host.contains(':') && port.chars().all(|c| c.is_ascii_digit()) {
+            return at.to_owned();
+        }
+    }
+    format!("{at}:80")
+}
+
+fn require_free_capacity(nodes: &[crate::cluster::NodeMemory], config: &RunConfig) -> Result<()> {
+    let needed = crate::config::expected_peak_bytes(config);
+    let free = crate::config::worker_free_bytes(nodes)?;
+    println!("capacity: worker free {free} bytes; expected peak with margin {needed} bytes");
+    if free < needed {
+        bail!(
+            "refusing to start: workers have {free} free bytes, need {needed} for loader + cold VM + forks plus margin"
+        );
+    }
+    Ok(())
 }
 
 fn sum_worker_in_use(nodes: &[crate::cluster::NodeMemory]) -> u64 {
@@ -930,10 +987,36 @@ pub async fn wait_for_stop_signal() {
 
 pub async fn cleanup_command(run_id: &str, list_only: bool) -> Result<()> {
     let cluster = LiveCluster::connect().await?;
-    cleanup_run(&cluster, run_id, !list_only).await?;
+    let remaining = cleanup_run(&cluster, run_id, !list_only).await?;
+    if !list_only && !remaining.is_empty() {
+        bail!("cleanup left resources for run id {run_id}");
+    }
     Ok(())
 }
 
 pub fn redact_err(err: anyhow::Error) -> String {
     connect::redact(&format!("{err:#}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_service_target;
+
+    #[test]
+    fn host_service_target_keeps_an_existing_port() {
+        assert_eq!(host_service_target("10.0.0.8:8080"), "10.0.0.8:8080");
+        assert_eq!(host_service_target("svc.internal:443"), "svc.internal:443");
+        assert_eq!(
+            host_service_target("[2001:db8::1]:8443"),
+            "[2001:db8::1]:8443"
+        );
+    }
+
+    #[test]
+    fn host_service_target_adds_port_80_when_missing() {
+        assert_eq!(host_service_target("10.0.0.8"), "10.0.0.8:80");
+        assert_eq!(host_service_target("svc.internal"), "svc.internal:80");
+        assert_eq!(host_service_target("2001:db8::1"), "[2001:db8::1]:80");
+        assert_eq!(host_service_target("[2001:db8::1]"), "[2001:db8::1]:80");
+    }
 }

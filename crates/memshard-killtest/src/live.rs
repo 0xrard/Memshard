@@ -28,9 +28,8 @@ pub struct LiveCluster {
 impl LiveCluster {
     /// Connect using env vars or the vx session file. Never logs the secret.
     pub async fn connect() -> Result<Self> {
-        Ok(Self {
-            client: connect::connect().await?,
-        })
+        let client = sdk_wait("connect", CONNECT_WAIT, connect::connect()).await??;
+        Ok(Self { client })
     }
 
     fn labels(run_id: &str, role: &str) -> [(String, String); 2] {
@@ -62,6 +61,23 @@ fn confirm_created(
     run_id: &str,
 ) -> Result<()> {
     assert_created(kind, id, name, labels, run_id).map_err(anyhow::Error::msg)
+}
+
+const CONNECT_WAIT: Duration = Duration::from_secs(60);
+const RPC_WAIT: Duration = Duration::from_secs(60);
+const DISK_WAIT: Duration = Duration::from_secs(600);
+const MACHINE_WAIT: Duration = Duration::from_secs(300);
+const POINT_WAIT: Duration = Duration::from_secs(600);
+const STOP_WAIT: Duration = Duration::from_secs(120);
+const EXEC_WAIT_SLACK: Duration = Duration::from_secs(15);
+
+async fn sdk_wait<F>(what: &str, limit: Duration, fut: F) -> Result<F::Output>
+where
+    F: std::future::IntoFuture,
+{
+    tokio::time::timeout(limit, fut.into_future())
+        .await
+        .map_err(|_| anyhow::anyhow!("{what} timed out after {}s", limit.as_secs()))
 }
 
 fn confirm_create_name(name: &str, run_id: &str) -> Result<()> {
@@ -110,12 +126,12 @@ impl ClusterApi for LiveCluster {
     }
 
     async fn version(&self) -> Result<String> {
-        let version = self.client.version().await?;
+        let version = sdk_wait("version", RPC_WAIT, self.client.version()).await??;
         Ok(format!("{} rules {}", version.build, version.rules))
     }
 
     async fn nodes(&self) -> Result<Vec<NodeMemory>> {
-        let nodes = self.client.nodes().await?;
+        let nodes = sdk_wait("nodes", RPC_WAIT, self.client.nodes()).await??;
         let mut out = Vec::new();
         for control in nodes.controls {
             out.push(NodeMemory {
@@ -152,21 +168,25 @@ impl ClusterApi for LiveCluster {
     }
 
     async fn host_services(&self) -> Result<Vec<HostServiceInfo>> {
-        Ok(self
-            .client
-            .host_services()
-            .list()
-            .await?
-            .into_iter()
-            .map(|svc| HostServiceInfo {
-                name: svc.name,
-                at: svc.at,
-            })
-            .collect())
+        Ok(sdk_wait(
+            "host_services",
+            RPC_WAIT,
+            self.client.host_services().list(),
+        )
+        .await??
+        .into_iter()
+        .map(|svc| HostServiceInfo {
+            name: svc.name,
+            at: svc.at,
+        })
+        .collect())
     }
 
     async fn totals_memory_used(&self) -> Result<u64> {
-        Ok(self.client.totals().await?.memory_used.get())
+        Ok(sdk_wait("totals", RPC_WAIT, self.client.totals())
+            .await??
+            .memory_used
+            .get())
     }
 
     async fn create_network(&self, name: &str, run_id: &str, role: &str) -> Result<NetworkInfo> {
@@ -175,7 +195,7 @@ impl ClusterApi for LiveCluster {
         for (k, v) in Self::labels(run_id, role) {
             builder = builder.label(k, v);
         }
-        let network = builder.await?;
+        let network = sdk_wait("create network", RPC_WAIT, builder).await??;
         let info = NetworkInfo {
             id: network.id.to_string(),
             name: network.name,
@@ -203,7 +223,7 @@ impl ClusterApi for LiveCluster {
         for (k, v) in Self::labels(run_id, role) {
             builder = builder.label(k, v);
         }
-        let disk = builder.wait().await?;
+        let disk = sdk_wait("create boot disk", DISK_WAIT, builder.wait()).await??;
         let info = DiskInfo {
             id: disk.id.to_string(),
             name: disk.name,
@@ -231,7 +251,7 @@ impl ClusterApi for LiveCluster {
         for (k, v) in Self::labels(run_id, role) {
             builder = builder.label(k, v);
         }
-        let disk = builder.wait().await?;
+        let disk = sdk_wait("copy disk", DISK_WAIT, builder.wait()).await??;
         let info = DiskInfo {
             id: disk.id.to_string(),
             name: disk.name,
@@ -268,7 +288,11 @@ impl ClusterApi for LiveCluster {
             if let Some(data) = spec.data_disk.as_deref() {
                 builder = builder.block(Block::new("data", data).mount_at("/data"));
             }
-            arrived(builder.wait().await?, "start from point").await?
+            arrived(
+                sdk_wait("start from point", MACHINE_WAIT, builder.wait()).await??,
+                "start from point",
+            )
+            .await?
         } else {
             let size = Size::new(spec.cpus, Bytes::gib(spec.memory_gib));
             let mut builder = self
@@ -284,7 +308,11 @@ impl ClusterApi for LiveCluster {
             if let Some(data) = spec.data_disk.as_deref() {
                 builder = builder.block(Block::new("data", data).mount_at("/data"));
             }
-            arrived(builder.wait().await?, "start machine").await?
+            arrived(
+                sdk_wait("start machine", MACHINE_WAIT, builder.wait()).await??,
+                "start machine",
+            )
+            .await?
         };
         let info = machine_info(machine);
         confirm_created(
@@ -304,7 +332,7 @@ impl ClusterApi for LiveCluster {
         for (k, v) in Self::labels(run_id, "point") {
             builder = builder.label(k, v);
         }
-        let point = builder.wait().await?;
+        let point = sdk_wait("capture point", POINT_WAIT, builder.wait()).await??;
         if let PointState::Failed { why } = point.state {
             bail!("point {} failed: {why}", point.id);
         }
@@ -337,7 +365,12 @@ impl ClusterApi for LiveCluster {
         // Copy with our name and labels at create time. Do not use
         // PointHandle::boot_disk(), which copies first and would leave an
         // unlabeled disk if a later rename failed.
-        let ready = self.client.point(point_id).ready().await?;
+        let ready = sdk_wait(
+            "point ready",
+            POINT_WAIT,
+            self.client.point(point_id).ready(),
+        )
+        .await??;
         let boot = ready
             .disk("boot")
             .ok_or_else(|| anyhow::anyhow!("point {point_id} has no boot disk"))?;
@@ -346,11 +379,13 @@ impl ClusterApi for LiveCluster {
     }
 
     async fn get_machine(&self, id: &str) -> Result<MachineInfo> {
-        Ok(machine_info(self.client.machine(id).get().await?))
+        Ok(machine_info(
+            sdk_wait("get machine", RPC_WAIT, self.client.machine(id).get()).await??,
+        ))
     }
 
     async fn get_point(&self, id: &str) -> Result<PointInfo> {
-        let point = self.client.point(id).get().await?;
+        let point = sdk_wait("get point", RPC_WAIT, self.client.point(id).get()).await??;
         Ok(PointInfo {
             id: point.id.to_string(),
             name: point.name,
@@ -359,7 +394,7 @@ impl ClusterApi for LiveCluster {
     }
 
     async fn get_disk(&self, id: &str) -> Result<DiskInfo> {
-        let disk = self.client.disk(id).get().await?;
+        let disk = sdk_wait("get disk", RPC_WAIT, self.client.disk(id).get()).await??;
         Ok(DiskInfo {
             id: disk.id.to_string(),
             name: disk.name,
@@ -368,7 +403,7 @@ impl ClusterApi for LiveCluster {
     }
 
     async fn get_network(&self, id: &str) -> Result<NetworkInfo> {
-        let network = self.client.network(id).get().await?;
+        let network = sdk_wait("get network", RPC_WAIT, self.client.network(id).get()).await??;
         Ok(NetworkInfo {
             id: network.id.to_string(),
             name: network.name,
@@ -377,12 +412,12 @@ impl ClusterApi for LiveCluster {
     }
 
     async fn list_machines(&self, run_id: &str) -> Result<Vec<MachineInfo>> {
-        let machines = self
-            .client
-            .machines()
-            .list()
-            .label(LABEL_RUN, run_id)
-            .await?;
+        let machines = sdk_wait(
+            "list machines",
+            RPC_WAIT,
+            self.client.machines().list().label(LABEL_RUN, run_id),
+        )
+        .await??;
         Ok(machines
             .into_iter()
             .filter(|m| belongs_to_run(&m.name, &m.labels, run_id))
@@ -391,7 +426,12 @@ impl ClusterApi for LiveCluster {
     }
 
     async fn list_points(&self, run_id: &str) -> Result<Vec<PointInfo>> {
-        let points = self.client.points().list().label(LABEL_RUN, run_id).await?;
+        let points = sdk_wait(
+            "list points",
+            RPC_WAIT,
+            self.client.points().list().label(LABEL_RUN, run_id),
+        )
+        .await??;
         Ok(points
             .into_iter()
             .filter(|p| belongs_to_run(&p.name, &p.labels, run_id))
@@ -404,7 +444,12 @@ impl ClusterApi for LiveCluster {
     }
 
     async fn list_disks(&self, run_id: &str) -> Result<Vec<DiskInfo>> {
-        let disks = self.client.disks().list().label(LABEL_RUN, run_id).await?;
+        let disks = sdk_wait(
+            "list disks",
+            RPC_WAIT,
+            self.client.disks().list().label(LABEL_RUN, run_id),
+        )
+        .await??;
         Ok(disks
             .into_iter()
             .filter(|d| belongs_to_run(&d.name, &d.labels, run_id))
@@ -417,12 +462,12 @@ impl ClusterApi for LiveCluster {
     }
 
     async fn list_networks(&self, run_id: &str) -> Result<Vec<NetworkInfo>> {
-        let networks = self
-            .client
-            .networks()
-            .list()
-            .label(LABEL_RUN, run_id)
-            .await?;
+        let networks = sdk_wait(
+            "list networks",
+            RPC_WAIT,
+            self.client.networks().list().label(LABEL_RUN, run_id),
+        )
+        .await??;
         Ok(networks
             .into_iter()
             .filter(|n| belongs_to_run(&n.name, &n.labels, run_id))
@@ -444,18 +489,18 @@ impl ClusterApi for LiveCluster {
     ) -> Result<()> {
         self.require_owned_machine(machine_id, run_id).await?;
         let chunks: Vec<Vec<u8>> = bytes.chunks(1024 * 1024).map(|c| c.to_vec()).collect();
-        self.client
-            .machine(machine_id)
-            .fs()
-            .user("root")
-            .write(
+        sdk_wait(
+            "write file",
+            DISK_WAIT,
+            self.client.machine(machine_id).fs().user("root").write(
                 path,
                 tokio_stream::iter(chunks),
                 Some(mode),
                 Some(Bytes::new(bytes.len() as u64)),
-            )
-            .await
-            .with_context(|| format!("write {path} into {machine_id}"))?;
+            ),
+        )
+        .await?
+        .with_context(|| format!("write {path} into {machine_id}"))?;
         Ok(())
     }
 
@@ -477,29 +522,40 @@ impl ClusterApi for LiveCluster {
                 .keep()
                 .name(format!("keep-{}", args.first().unwrap_or(&"cmd")));
         }
-        let mut stream = self
-            .client
-            .machine(machine_id)
-            .exec(exec, tokio_stream::iter([Typed::End]))
-            .await?;
+        let mut stream = sdk_wait(
+            "exec start",
+            RPC_WAIT,
+            self.client
+                .machine(machine_id)
+                .exec(exec, tokio_stream::iter([Typed::End])),
+        )
+        .await??;
         if keep {
             // Leave the command running; drain the stream in the background.
             tokio::spawn(async move { while stream.next().await.is_some() {} });
             return Ok((0, "kept".into()));
         }
-        let mut output = Vec::new();
-        let mut code = 0;
-        while let Some(item) = stream.next().await {
-            match item? {
-                Written::Output(bytes) | Written::Errors(bytes) => output.extend(bytes),
-                Written::Exited(virtax::Ended::Code(c)) => code = c,
-                Written::Exited(virtax::Ended::Signal(sig)) => {
-                    bail!("command ended by signal {sig}")
+        let drain_limit = if timeout_secs > 0 {
+            Duration::from_secs(timeout_secs).saturating_add(EXEC_WAIT_SLACK)
+        } else {
+            RPC_WAIT
+        };
+        sdk_wait("exec", drain_limit, async move {
+            let mut output = Vec::new();
+            let mut code = 0;
+            while let Some(item) = stream.next().await {
+                match item? {
+                    Written::Output(bytes) | Written::Errors(bytes) => output.extend(bytes),
+                    Written::Exited(virtax::Ended::Code(c)) => code = c,
+                    Written::Exited(virtax::Ended::Signal(sig)) => {
+                        bail!("command ended by signal {sig}")
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
-        }
-        Ok((code, String::from_utf8_lossy(&output).into_owned()))
+            Ok((code, String::from_utf8_lossy(&output).into_owned()))
+        })
+        .await?
     }
 
     async fn stop_machine(&self, id: &str, run_id: &str) -> Result<()> {
@@ -514,7 +570,12 @@ impl ClusterApi for LiveCluster {
         .map_err(anyhow::Error::msg)?;
         if machine.phase != Phase::Stopped.to_string() {
             let _ = arrived(
-                self.client.machine(id).stop().force().wait().await?,
+                sdk_wait(
+                    "stop machine",
+                    STOP_WAIT,
+                    self.client.machine(id).stop().force().wait(),
+                )
+                .await??,
                 "stop machine",
             )
             .await?;
@@ -535,7 +596,7 @@ impl ClusterApi for LiveCluster {
         // Leave disks in place. Cleanup deletes leftover disks only after
         // `remove_disk` re-checks the run id. That keeps every disk delete
         // on the guarded path.
-        self.client.machine(id).remove().await?;
+        sdk_wait("remove machine", RPC_WAIT, self.client.machine(id).remove()).await??;
         Ok(())
     }
 
@@ -543,7 +604,7 @@ impl ClusterApi for LiveCluster {
         let point = self.get_point(id).await?;
         assert_owned(ResourceKind::Point, id, &point.name, &point.labels, run_id)
             .map_err(anyhow::Error::msg)?;
-        self.client.point(id).remove().await?;
+        sdk_wait("remove point", RPC_WAIT, self.client.point(id).remove()).await??;
         Ok(())
     }
 
@@ -551,7 +612,7 @@ impl ClusterApi for LiveCluster {
         let disk = self.get_disk(id).await?;
         assert_owned(ResourceKind::Disk, id, &disk.name, &disk.labels, run_id)
             .map_err(anyhow::Error::msg)?;
-        self.client.disk(id).remove().await?;
+        sdk_wait("remove disk", RPC_WAIT, self.client.disk(id).remove()).await??;
         Ok(())
     }
 
@@ -565,7 +626,7 @@ impl ClusterApi for LiveCluster {
             run_id,
         )
         .map_err(anyhow::Error::msg)?;
-        self.client.network(id).remove().await?;
+        sdk_wait("remove network", RPC_WAIT, self.client.network(id).remove()).await??;
         Ok(())
     }
 }

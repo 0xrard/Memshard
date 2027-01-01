@@ -69,7 +69,7 @@ fn main_dry_run_arm_does_not_open_a_live_client() {
         .unwrap();
     assert!(!dry.contains("LiveCluster"));
     assert!(!dry.contains("connect::"));
-    assert!(dry.contains("print_plan"));
+    assert!(dry.contains("dry_run::execute"));
 
     let run_dry = src
         .split("Command::Run(flags) if flags.dry_run")
@@ -79,7 +79,7 @@ fn main_dry_run_arm_does_not_open_a_live_client() {
         .next()
         .unwrap();
     assert!(!run_dry.contains("LiveCluster"));
-    assert!(run_dry.contains("print_plan"));
+    assert!(run_dry.contains("dry_run::execute"));
 }
 
 #[test]

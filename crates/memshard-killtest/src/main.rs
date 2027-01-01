@@ -27,24 +27,35 @@ async fn real_main() -> Result<ExitCode> {
             let config = RunConfig::from_flags(flags, true)?;
             // Production dry-run prints the plan and returns. It does not
             // open a cluster connection and does not call mutating methods.
-            dry_run::print_plan(&config)?;
+            dry_run::execute(&config)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Run(flags) if flags.dry_run => {
             let config = RunConfig::from_flags(flags, true)?;
-            dry_run::print_plan(&config)?;
+            dry_run::execute(&config)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Run(flags) => {
             let config = RunConfig::from_flags(flags, false)?;
+            let deadline = std::time::Duration::from_secs(config.deadline_secs);
             tokio::select! {
-                result = run_live(config) => {
-                    let verdict = result?;
-                    Ok(if verdict == Verdict::Pass {
-                        ExitCode::SUCCESS
-                    } else {
-                        ExitCode::from(2)
-                    })
+                result = tokio::time::timeout(deadline, run_live(config)) => {
+                    match result {
+                        Ok(Ok(verdict)) => Ok(if verdict == Verdict::Pass {
+                            ExitCode::SUCCESS
+                        } else {
+                            ExitCode::from(2)
+                        }),
+                        Ok(Err(err)) => Err(err),
+                        Err(_) => {
+                            // Dropping the `run_live` future drops CleanupGuard.
+                            eprintln!(
+                                "hard stop: {}s deadline reached; drop guard is cleaning this run",
+                                deadline.as_secs()
+                            );
+                            Ok(ExitCode::from(1))
+                        }
+                    }
                 }
                 _ = wait_for_stop_signal() => {
                     // Dropping the `run_live` future drops CleanupGuard, which

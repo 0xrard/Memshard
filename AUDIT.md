@@ -13,7 +13,7 @@ This file maps the five independent-audit checks to the exact files and function
 | Source test: no other harness module opens or holds a virtax client | `crates/memshard-killtest/tests/audit_source.rs` (`only_connect_opens_the_virtax_client`) |
 | Credentials loaded from `VIRTAX_API` / `VIRTAX_API_KEY` or vx `session.json` | `connect.rs` (`connect`, `read_session`) |
 | Session `Debug` redacts the token | `connect.rs` (`impl Debug for SessionFile`) |
-| Secrets redacted before error output | `connect.rs` (`redact`), `main.rs` (`redact_err`), `run.rs` / `cleanup.rs` cleanup errors |
+| Secrets redacted before error output, including non-empty keys shorter than 4 characters | `connect.rs` (`redact`); tests `redact_hides_api_key`, `redact_hides_short_api_key`; `main.rs` (`redact_err`); `run.rs` / `cleanup.rs` cleanup errors |
 | Dry-run CLI test strips credentials and still succeeds | `crates/memshard-killtest/tests/dry_run_cli.rs` |
 | Guest generation is local; probes run inside the VM | `crates/memshard-guest/src/dataset.rs`, `probe.rs` |
 | Optional image build is documented as build-time only | `guest/Dockerfile`, `README.md` |
@@ -30,6 +30,7 @@ The virtax SDK itself opens a gRPC connection to the configured API. That is the
 | Production source contains no `cluster.toml`, `virtax-install`, `virtax_install`, or `vx cluster` | `crates/memshard-killtest/tests/audit_source.rs` (`code_never_touches_cluster_config_or_installer`) |
 | Cluster interaction is only the typed SDK in `live.rs` | `crates/memshard-killtest/src/live.rs` |
 | Host services and nodes are listed, never changed | `LiveCluster::host_services`, `LiveCluster::nodes` |
+| Before any create, worker free memory is read and the run is refused if it is below the expected peak plus margin | `run.rs` (`require_free_capacity`), `config.rs` (`expected_peak_bytes`, `worker_free_bytes`) |
 
 ## 3. Run id on every created resource; deletes are guarded
 
@@ -52,16 +53,22 @@ A point remove also removes that point's frozen disks. Those frozen disks belong
 
 ## 4. Cleanup always runs
 
-**Claim.** Cleanup runs on success, error, panic, SIGINT/SIGTERM, plus the standalone `cleanup --run-id` subcommand that lists before deleting.
+**Claim.** Cleanup runs on success, error, panic, SIGINT/SIGTERM, and the hard deadline. The standalone `cleanup --run-id` subcommand lists before deleting and exits non-zero if any owned resource remains.
 
 | Enforcement | Location |
 | --- | --- |
-| Success and error path of a live run | `run.rs` (`run_live`: `cleanup_run`, then `guard.disarm` only if cleanup succeeded) |
+| Success and error path of a live run | `run.rs` (`run_live`: `cleanup_run`, then `guard.disarm` only if cleanup succeeded and the re-list is empty) |
+| After deletes, cleanup re-lists by run id; leftovers are an error | `cleanup.rs` (`cleanup_run`); test `leftover_disk_makes_cleanup_fail` |
+| One failed stop/remove does not skip later resources; each delete is retried a bounded number of times; errors are returned together | `cleanup.rs` (`retry_op`, `DELETE_RETRIES`); test `one_failed_machine_does_not_skip_the_rest` |
 | Drop guard for panic, early return, and cancelled futures | `cleanup.rs` (`CleanupGuard`, `Drop`); test `drop_guard_cleans_owned_resources` |
 | SIGINT and SIGTERM cancel `run_live` so the drop guard runs | `main.rs` (`tokio::select!` with `wait_for_stop_signal`); `run.rs` (`wait_for_stop_signal`) |
+| Hard deadline wraps `run_live` in `tokio::time::timeout` inside the same `select!`, so expiry drops the future and the guard | `main.rs` |
+| SDK waits and RPCs have timeouts so a hung wait cannot outlive the run | `live.rs` (`sdk_wait`, `CONNECT_WAIT`, `RPC_WAIT`, `DISK_WAIT`, `MACHINE_WAIT`, `POINT_WAIT`, `STOP_WAIT`, exec drain) |
 | Signal path does not call `process::exit` (which would skip Drop) | `main.rs`; test `main_signal_path_does_not_skip_drop_with_process_exit` |
-| Standalone cleanup lists first | `cleanup.rs` (`cleanup_run` prints `Listed::render` before any delete); source test `cleanup_lists_before_deleting`; CLI `cleanup --run-id` and `--list-only` |
-| Deadline / error still returns through `run_live`, which cleans | `run.rs` |
+| Standalone cleanup lists first and exits non-zero when resources remain | `cleanup.rs` (`cleanup_run` prints `Listed::render` before any delete); `run.rs` (`cleanup_command`); source test `cleanup_lists_before_deleting`; CLI `cleanup --run-id` and `--list-only` |
+| Between-step deadline checks remain as a secondary stop | `run.rs` (`Deadline::check`) |
+
+SIGKILL, OOM kill, and a second Ctrl-C can still leave resources. RUNBOOK step 7 is mandatory after every run.
 
 ## 5. Dry-run creates nothing
 
@@ -69,11 +76,18 @@ A point remove also removes that point's frozen disks. Those frozen disks belong
 
 | Enforcement | Location |
 | --- | --- |
-| `main.rs` dry-run arms call only `dry_run::print_plan` | `crates/memshard-killtest/src/main.rs` |
-| `print_plan` only renders text | `crates/memshard-killtest/src/dry_run.rs` (`print_plan`), `plan.rs` (`render`) |
+| `main.rs` dry-run arms call only `dry_run::execute` | `crates/memshard-killtest/src/main.rs` |
+| `execute` is the production dry-run entry for both `dry-run` and `run --dry-run`; it prints the plan and asserts zero client opens | `crates/memshard-killtest/src/dry_run.rs` (`execute`, `execute_with_probe`, `print_plan`), `plan.rs` (`render`) |
 | Source test: dry-run arms never open a live client | `tests/audit_source.rs` (`dry_run_module_never_opens_a_live_client`, `main_dry_run_arm_does_not_open_a_live_client`) |
 | `DryRunCluster` mutating methods increment a counter and refuse | `cluster.rs` (`DryRunCluster::refuse_mutation`) |
-| Test: dry-run path records **zero** mutations and zero calls | `dry_run.rs` (`dry_run_makes_no_mutating_calls`) |
+| Test: the real dry-run entry records **zero** mutations, zero cluster calls, and zero client opens | `dry_run.rs` (`dry_run_execute_makes_no_mutating_calls`) |
 | CLI test: `dry-run` and `run --dry-run` succeed with no `VIRTAX_API` | `tests/dry_run_cli.rs` |
 
-Production dry-run does not construct `LiveCluster` or `DryRunCluster`. `DryRunCluster` exists so a mistaken wiring of the live runner to a dry-run object would fail loudly and be visible to the mutation counter.
+Production dry-run does not construct `LiveCluster`. `execute` still builds a `DryRunCluster` probe so any accidental cluster call would be recorded and fail the dry-run.
+
+## Other audit fixes
+
+| Item | Location |
+| --- | --- |
+| Failed isolation probe is `Unknown`; any `Unknown` fails the isolation check | `run.rs` (`probe`, `parse_probe`), `thresholds.rs` (`Reachability::Unknown`, `isolation_check`); test `isolation_fails_if_any_probe_is_unknown` |
+| Host-service probe target keeps an existing port and otherwise uses port 80 | `run.rs` (`host_service_target`); tests `host_service_target_keeps_an_existing_port`, `host_service_target_adds_port_80_when_missing` |

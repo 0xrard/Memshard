@@ -40,9 +40,18 @@ impl std::fmt::Debug for SessionFile {
     }
 }
 
+static CLIENT_OPEN_ATTEMPTS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// How many times this process tried to open a virtax client.
+pub fn client_open_attempts() -> usize {
+    CLIENT_OPEN_ATTEMPTS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Connect to the configured virtax API. The only network destination of this
 /// process is that API.
 pub async fn connect() -> Result<Client> {
+    CLIENT_OPEN_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if let Some(api) = env_nonempty(API_VAR) {
         let api: Api = api.parse().context("VIRTAX_API is not a valid API name")?;
         if let Some(key) = env_nonempty(KEY_VAR) {
@@ -135,12 +144,10 @@ fn session_token_for(api: &str) -> Result<Option<SessionToken>> {
 pub fn redact(text: &str) -> String {
     let mut out = text.to_owned();
     if let Some(key) = env_nonempty(KEY_VAR) {
-        if key.len() >= 4 {
-            out = out.replace(&key, "[redacted]");
-        }
+        out = out.replace(&key, "[redacted]");
     }
     if let Ok(Some(remembered)) = read_session() {
-        if remembered.session.token.len() >= 4 {
+        if !remembered.session.token.is_empty() {
             out = out.replace(&remembered.session.token, "[redacted]");
         }
     }
@@ -156,6 +163,15 @@ mod tests {
         std::env::set_var(KEY_VAR, "super-secret-key");
         let redacted = redact("failed with super-secret-key");
         assert!(!redacted.contains("super-secret-key"));
+        assert!(redacted.contains("[redacted]"));
+        std::env::remove_var(KEY_VAR);
+    }
+
+    #[test]
+    fn redact_hides_short_api_key() {
+        std::env::set_var(KEY_VAR, "xy");
+        let redacted = redact("failed with xy");
+        assert!(!redacted.contains("xy"));
         assert!(redacted.contains("[redacted]"));
         std::env::remove_var(KEY_VAR);
     }

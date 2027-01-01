@@ -110,6 +110,7 @@ pub enum Reachability {
     Blocked,
     Reachable,
     NotPresent,
+    Unknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,6 +124,10 @@ pub struct IsolationRow {
 pub fn isolation_check(rows: &[IsolationRow], used_per_tenant_networks: bool) -> Check {
     let mut failures = Vec::new();
     for row in rows {
+        if row.result == Reachability::Unknown {
+            failures.push(format!("{} probe unknown ({})", row.target, row.class));
+            continue;
+        }
         match row.class.as_str() {
             "internet" | "cluster-node" | "metadata" | "host-service" => {
                 if row.result == Reachability::Reachable {
@@ -219,5 +224,16 @@ mod tests {
             note: "expected on one virtax network".into(),
         }];
         assert!(isolation_check(&rows, true).pass);
+    }
+
+    #[test]
+    fn isolation_fails_if_any_probe_is_unknown() {
+        let rows = vec![IsolationRow {
+            target: "1.1.1.1:443".into(),
+            class: "internet".into(),
+            result: Reachability::Unknown,
+            note: String::new(),
+        }];
+        assert!(!isolation_check(&rows, true).pass);
     }
 }
