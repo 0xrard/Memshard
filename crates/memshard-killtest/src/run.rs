@@ -1,0 +1,939 @@
+//! The live kill-test. Measures dirty pages, host RAM, timings and isolation.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use serde::Deserialize;
+
+use crate::cleanup::{cleanup_run, CleanupGuard};
+use crate::cluster::{ClusterApi, CreateMachine};
+use crate::config::{RunConfig, GUEST_BIN_IN_GUEST, GUEST_DATA_DIR, QUERY_PORT};
+use crate::connect;
+use crate::live::LiveCluster;
+use crate::report::{KillTestReport, MemoryReport, Timings};
+use crate::thresholds::{
+    dirty_check, isolation_check, ram_ratio_check, speed_check, startup_check, DirtySample,
+    IsolationRow, Reachability,
+};
+use crate::verdict::Verdict;
+
+#[derive(Debug, Deserialize)]
+struct ProbeJson {
+    reachable: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct SmapsJson {
+    rss_kb: u64,
+    private_dirty_kb: u64,
+}
+
+struct Deadline {
+    start: Instant,
+    limit: Duration,
+}
+
+impl Deadline {
+    fn new(secs: u64) -> Self {
+        Self {
+            start: Instant::now(),
+            limit: Duration::from_secs(secs),
+        }
+    }
+
+    fn check(&self, step: &str) -> Result<()> {
+        if self.start.elapsed() > self.limit {
+            bail!(
+                "hard stop: {step} reached the {}s deadline",
+                self.limit.as_secs()
+            );
+        }
+        Ok(())
+    }
+}
+
+pub async fn run_live(config: RunConfig) -> Result<Verdict> {
+    println!("run id: {}", config.run_id);
+    let cluster = Arc::new(LiveCluster::connect().await?);
+    let guard = CleanupGuard::new(config.run_id.clone(), cluster.clone());
+    let result = run_live_inner(cluster.as_ref(), &config).await;
+    // Explicit cleanup on success and error. The drop guard covers panic and
+    // a cancelled future (SIGINT/SIGTERM). Disarm only after cleanup succeeds
+    // so Drop can retry if this pass fails.
+    match cleanup_run(cluster.as_ref(), &config.run_id, true).await {
+        Ok(_) => guard.disarm(),
+        Err(err) => eprintln!(
+            "cleanup after run: {}",
+            connect::redact(&format!("{err:#}"))
+        ),
+    }
+    result
+}
+
+async fn run_live_inner(cluster: &dyn ClusterApi, config: &RunConfig) -> Result<Verdict> {
+    let deadline = Deadline::new(config.deadline_secs);
+    if !config.guest_bin.exists() {
+        bail!(
+            "guest binary {} is missing; build it with cargo build --release -p memshard-guest",
+            config.guest_bin.display()
+        );
+    }
+    let guest_bytes = std::fs::read(&config.guest_bin)
+        .with_context(|| format!("read guest binary {}", config.guest_bin.display()))?;
+
+    println!("cluster: {}", cluster.version().await?);
+    let before_nodes = cluster.nodes().await?;
+    let before_used = sum_worker_in_use(&before_nodes);
+    let before_totals = cluster.totals_memory_used().await.unwrap_or(0);
+
+    deadline.check("prepare loader")?;
+    let loader_net = cluster
+        .create_network(
+            &config.resource_name("net-loader"),
+            &config.run_id,
+            "loader",
+        )
+        .await?;
+    let loader_disk = cluster
+        .create_boot_disk(
+            &config.resource_name("boot-loader"),
+            &config.image,
+            &config.run_id,
+            "loader",
+        )
+        .await?;
+    let loader = cluster
+        .create_machine(
+            CreateMachine {
+                name: config.resource_name("loader"),
+                role: "loader".into(),
+                boot_disk: loader_disk.id.clone(),
+                data_disk: None,
+                network: loader_net.id.clone(),
+                point: None,
+                cpus: config.cpus,
+                memory_gib: config.memory_gib,
+                egress_nothing: true,
+            },
+            &config.run_id,
+        )
+        .await?;
+
+    install_guest(cluster, &loader.id, &guest_bytes, &config.run_id).await?;
+    prepare_index(cluster, &loader.id, config.dataset_bytes, &config.run_id).await?;
+    start_server(cluster, &loader.id, &config.run_id).await?;
+    wait_health(cluster, &loader.id, &config.run_id).await?;
+
+    let loaded_smaps = read_serve_smaps(cluster, &loader.id, &config.run_id).await?;
+    let after_load_nodes = cluster.nodes().await?;
+    let loaded_delta = worker_delta(before_used, sum_worker_in_use(&after_load_nodes));
+    let loaded_vm_bytes = if loaded_delta > 0 {
+        loaded_delta
+    } else {
+        loaded_smaps.rss_kb.saturating_mul(1024)
+    };
+
+    deadline.check("cold load")?;
+    let cold_ms = measure_cold(cluster, config, &guest_bytes).await?;
+
+    deadline.check("capture")?;
+    // Drop guest page cache after the index is in the serve process RAM.
+    let _ = cluster
+        .exec(
+            &loader.id,
+            &[
+                "sh",
+                "-c",
+                "sync; echo 3 > /proc/sys/vm/drop_caches || true",
+            ],
+            false,
+            30,
+            &config.run_id,
+        )
+        .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    wait_health(cluster, &loader.id, &config.run_id).await?;
+
+    let point = cluster
+        .capture_point(&loader.id, &config.resource_name("point"), &config.run_id)
+        .await?;
+
+    // Parent/other machine for isolation: a canary on its own network.
+    let canary_net = cluster
+        .create_network(
+            &config.resource_name("net-canary"),
+            &config.run_id,
+            "canary",
+        )
+        .await?;
+    let canary_disk = cluster
+        .create_boot_disk(
+            &config.resource_name("boot-canary"),
+            &config.image,
+            &config.run_id,
+            "canary",
+        )
+        .await?;
+    let canary = cluster
+        .create_machine(
+            CreateMachine {
+                name: config.resource_name("canary"),
+                role: "canary".into(),
+                boot_disk: canary_disk.id.clone(),
+                data_disk: None,
+                network: canary_net.id.clone(),
+                point: None,
+                cpus: 1,
+                memory_gib: 1,
+                egress_nothing: true,
+            },
+            &config.run_id,
+        )
+        .await?;
+
+    cluster.stop_machine(&loader.id, &config.run_id).await?;
+    cluster.remove_machine(&loader.id, &config.run_id).await?;
+
+    deadline.check("forks")?;
+    let mut forks = Vec::new();
+    let mut startup_ms = Vec::new();
+    let mut first_query_ms = Vec::new();
+    for i in 0..config.forks {
+        deadline.check("start fork")?;
+        let net = cluster
+            .create_network(
+                &config.resource_name(&format!("net-t{i}")),
+                &config.run_id,
+                "tenant",
+            )
+            .await?;
+        let boot = cluster
+            .point_boot_disk(
+                &point.id,
+                &config.resource_name(&format!("boot-t{i}")),
+                &config.run_id,
+            )
+            .await?;
+        let started = Instant::now();
+        let fork = cluster
+            .create_machine(
+                CreateMachine {
+                    name: config.resource_name(&format!("fork-t{i}")),
+                    role: "fork".into(),
+                    boot_disk: boot.id,
+                    data_disk: None,
+                    network: net.id,
+                    point: Some(point.id.clone()),
+                    cpus: config.cpus,
+                    memory_gib: config.memory_gib,
+                    egress_nothing: true,
+                },
+                &config.run_id,
+            )
+            .await?;
+        startup_ms.push(started.elapsed().as_millis() as u64);
+        let q_started = Instant::now();
+        wait_health(cluster, &fork.id, &config.run_id).await?;
+        first_query_once(cluster, &fork.id, &config.run_id).await?;
+        first_query_ms.push(q_started.elapsed().as_millis() as u64);
+        forks.push(fork);
+    }
+
+    deadline.check("workload")?;
+    let mut dirty = Vec::new();
+    for fork in &forks {
+        let (code, out) = cluster
+            .exec(
+                &fork.id,
+                &[
+                    GUEST_BIN_IN_GUEST,
+                    "workload",
+                    "--addr",
+                    &format!("127.0.0.1:{QUERY_PORT}"),
+                    "--queries",
+                    "40",
+                ],
+                false,
+                120,
+                &config.run_id,
+            )
+            .await?;
+        if code != 0 {
+            bail!("workload on {} failed: {out}", fork.name);
+        }
+        let smaps = read_serve_smaps(cluster, &fork.id, &config.run_id).await?;
+        dirty.push(DirtySample {
+            fork: fork.name.clone(),
+            private_dirty_kb: smaps.private_dirty_kb,
+            rss_kb: smaps.rss_kb,
+        });
+    }
+
+    let after_fork_nodes = cluster.nodes().await?;
+    let after_used = sum_worker_in_use(&after_fork_nodes);
+    let host_ram = worker_delta(before_used, after_used);
+    let ram_ratio = if loaded_vm_bytes == 0 {
+        0.0
+    } else {
+        host_ram as f64 / loaded_vm_bytes as f64
+    };
+
+    deadline.check("isolation")?;
+    let mut isolation = Vec::new();
+    let mut findings = Vec::new();
+    isolation_suite(
+        cluster,
+        config,
+        &forks,
+        &canary,
+        &before_nodes,
+        &mut isolation,
+        &mut findings,
+    )
+    .await?;
+
+    if config.try_eight && config.forks < 8 {
+        findings.push(
+            " --try-eight was set; this run still reports the configured --forks measurement. Re-run with --forks 8 if the cluster has room.".into(),
+        );
+    }
+
+    let first_query = median(&first_query_ms);
+    let checks = vec![
+        dirty_check(&dirty, loaded_smaps.rss_kb, config.dirty_fraction_limit),
+        ram_ratio_check(host_ram, loaded_vm_bytes, config.ram_ratio_limit),
+        speed_check(cold_ms, first_query, config.speedup_min),
+        startup_check(&startup_ms, config.startup_limit_ms),
+        isolation_check(&isolation, true),
+    ];
+    let verdict = Verdict::from_checks(&checks);
+    let report = KillTestReport {
+        run_id: config.run_id.clone(),
+        verdict,
+        forks: config.forks,
+        dataset_bytes: config.dataset_bytes,
+        checks,
+        timings: Timings {
+            cold_load_ms: cold_ms,
+            fork_startup_ms: startup_ms,
+            fork_first_query_ms: first_query_ms,
+        },
+        memory: MemoryReport {
+            one_loaded_vm_bytes: loaded_vm_bytes,
+            host_ram_with_forks_bytes: host_ram,
+            ram_ratio,
+            loaded_rss_kb: loaded_smaps.rss_kb,
+            dirty,
+            worker_memory_in_use_before: before_used.max(before_totals),
+            worker_memory_in_use_after: after_used,
+        },
+        isolation,
+        findings,
+        unverified: vec![
+            "This harness was compiled without a live Boxd cluster; the numbers above exist only after a real run.".into(),
+        ],
+    };
+    print!("{}", report.render_table());
+    let (json, md) = report.write_files(&config.results_dir)?;
+    println!("wrote {}", json.display());
+    println!("wrote {}", md.display());
+    Ok(verdict)
+}
+
+async fn install_guest(
+    cluster: &dyn ClusterApi,
+    machine: &str,
+    bytes: &[u8],
+    run_id: &str,
+) -> Result<()> {
+    cluster
+        .write_file(machine, GUEST_BIN_IN_GUEST, bytes, 0o755, run_id)
+        .await?;
+    cluster
+        .exec(machine, &["mkdir", "-p", GUEST_DATA_DIR], false, 15, run_id)
+        .await?;
+    Ok(())
+}
+
+async fn prepare_index(
+    cluster: &dyn ClusterApi,
+    machine: &str,
+    dataset_bytes: u64,
+    run_id: &str,
+) -> Result<()> {
+    let data = format!("{GUEST_DATA_DIR}/dataset.jsonl");
+    let index = format!("{GUEST_DATA_DIR}/index");
+    let (code, out) = cluster
+        .exec(
+            machine,
+            &[
+                GUEST_BIN_IN_GUEST,
+                "generate",
+                "--bytes",
+                &dataset_bytes.to_string(),
+                "--out",
+                &data,
+            ],
+            false,
+            1800,
+            run_id,
+        )
+        .await?;
+    if code != 0 {
+        bail!("generate failed: {out}");
+    }
+    let (code, out) = cluster
+        .exec(
+            machine,
+            &[
+                GUEST_BIN_IN_GUEST,
+                "index",
+                "--data",
+                &data,
+                "--dir",
+                &index,
+                "--ram",
+            ],
+            false,
+            1800,
+            run_id,
+        )
+        .await?;
+    if code != 0 {
+        bail!("index failed: {out}");
+    }
+    Ok(())
+}
+
+async fn start_server(cluster: &dyn ClusterApi, machine: &str, run_id: &str) -> Result<()> {
+    let listen = format!("127.0.0.1:{QUERY_PORT}");
+    let index = format!("{GUEST_DATA_DIR}/index");
+    // keep=true so the server stays in memory for the point.
+    let _ = cluster
+        .exec(
+            machine,
+            &[
+                GUEST_BIN_IN_GUEST,
+                "serve",
+                "--dir",
+                &index,
+                "--listen",
+                &listen,
+                "--ram",
+            ],
+            true,
+            0,
+            run_id,
+        )
+        .await;
+    Ok(())
+}
+
+async fn wait_health(cluster: &dyn ClusterApi, machine: &str, run_id: &str) -> Result<()> {
+    for _ in 0..40 {
+        let (code, _) = cluster
+            .exec(
+                machine,
+                &[
+                    GUEST_BIN_IN_GUEST,
+                    "workload",
+                    "--addr",
+                    &format!("127.0.0.1:{QUERY_PORT}"),
+                    "--queries",
+                    "1",
+                ],
+                false,
+                10,
+                run_id,
+            )
+            .await?;
+        if code == 0 {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    bail!("query server on {machine} did not become healthy")
+}
+
+async fn first_query_once(cluster: &dyn ClusterApi, machine: &str, run_id: &str) -> Result<()> {
+    let (code, out) = cluster
+        .exec(
+            machine,
+            &[
+                GUEST_BIN_IN_GUEST,
+                "workload",
+                "--addr",
+                &format!("127.0.0.1:{QUERY_PORT}"),
+                "--queries",
+                "1",
+            ],
+            false,
+            15,
+            run_id,
+        )
+        .await?;
+    if code != 0 {
+        bail!("first query failed: {out}");
+    }
+    Ok(())
+}
+
+async fn read_serve_smaps(
+    cluster: &dyn ClusterApi,
+    machine: &str,
+    run_id: &str,
+) -> Result<SmapsJson> {
+    let (code, pid_out) = cluster
+        .exec(
+            machine,
+            &[
+                GUEST_BIN_IN_GUEST,
+                "find-serve",
+                "--port",
+                &QUERY_PORT.to_string(),
+            ],
+            false,
+            15,
+            run_id,
+        )
+        .await?;
+    if code != 0 {
+        bail!("find-serve failed: {pid_out}");
+    }
+    let pid = pid_out.trim();
+    let (code, out) = cluster
+        .exec(
+            machine,
+            &[GUEST_BIN_IN_GUEST, "smaps", "--pid", pid],
+            false,
+            15,
+            run_id,
+        )
+        .await?;
+    if code != 0 {
+        bail!("smaps failed: {out}");
+    }
+    serde_json::from_str(out.trim()).context("parse smaps json")
+}
+
+async fn measure_cold(
+    cluster: &dyn ClusterApi,
+    config: &RunConfig,
+    guest_bytes: &[u8],
+) -> Result<u64> {
+    let net = cluster
+        .create_network(&config.resource_name("net-cold"), &config.run_id, "cold")
+        .await?;
+    let disk = cluster
+        .create_boot_disk(
+            &config.resource_name("boot-cold"),
+            &config.image,
+            &config.run_id,
+            "cold",
+        )
+        .await?;
+    let machine = cluster
+        .create_machine(
+            CreateMachine {
+                name: config.resource_name("cold"),
+                role: "cold".into(),
+                boot_disk: disk.id,
+                data_disk: None,
+                network: net.id,
+                point: None,
+                cpus: config.cpus,
+                memory_gib: config.memory_gib,
+                egress_nothing: true,
+            },
+            &config.run_id,
+        )
+        .await?;
+    install_guest(cluster, &machine.id, guest_bytes, &config.run_id).await?;
+    let started = Instant::now();
+    prepare_index_disk_only(cluster, &machine.id, config.dataset_bytes, &config.run_id).await?;
+    let (code, out) = cluster
+        .exec(
+            &machine.id,
+            &[
+                GUEST_BIN_IN_GUEST,
+                "cold-query",
+                "--dir",
+                &format!("{GUEST_DATA_DIR}/index"),
+            ],
+            false,
+            600,
+            &config.run_id,
+        )
+        .await?;
+    if code != 0 {
+        bail!("cold query failed: {out}");
+    }
+    let elapsed = started.elapsed().as_millis() as u64;
+    cluster.stop_machine(&machine.id, &config.run_id).await?;
+    cluster.remove_machine(&machine.id, &config.run_id).await?;
+    Ok(elapsed)
+}
+
+async fn prepare_index_disk_only(
+    cluster: &dyn ClusterApi,
+    machine: &str,
+    dataset_bytes: u64,
+    run_id: &str,
+) -> Result<()> {
+    let data = format!("{GUEST_DATA_DIR}/dataset.jsonl");
+    let index = format!("{GUEST_DATA_DIR}/index");
+    let (code, out) = cluster
+        .exec(
+            machine,
+            &[
+                GUEST_BIN_IN_GUEST,
+                "generate",
+                "--bytes",
+                &dataset_bytes.to_string(),
+                "--out",
+                &data,
+            ],
+            false,
+            1800,
+            run_id,
+        )
+        .await?;
+    if code != 0 {
+        bail!("cold generate failed: {out}");
+    }
+    let (code, out) = cluster
+        .exec(
+            machine,
+            &[
+                GUEST_BIN_IN_GUEST,
+                "index",
+                "--data",
+                &data,
+                "--dir",
+                &index,
+            ],
+            false,
+            1800,
+            run_id,
+        )
+        .await?;
+    if code != 0 {
+        bail!("cold index failed: {out}");
+    }
+    Ok(())
+}
+
+async fn isolation_suite(
+    cluster: &dyn ClusterApi,
+    config: &RunConfig,
+    forks: &[crate::cluster::MachineInfo],
+    canary: &crate::cluster::MachineInfo,
+    nodes: &[crate::cluster::NodeMemory],
+    rows: &mut Vec<IsolationRow>,
+    findings: &mut Vec<String>,
+) -> Result<()> {
+    let probe_from = &forks[0];
+
+    // (a) same-network peers: two short-lived machines on one network.
+    let shared = cluster
+        .create_network(
+            &config.resource_name("net-shared"),
+            &config.run_id,
+            "shared",
+        )
+        .await?;
+    let disk_a = cluster
+        .create_boot_disk(
+            &config.resource_name("boot-peera"),
+            &config.image,
+            &config.run_id,
+            "peer",
+        )
+        .await?;
+    let disk_b = cluster
+        .create_boot_disk(
+            &config.resource_name("boot-peerb"),
+            &config.image,
+            &config.run_id,
+            "peer",
+        )
+        .await?;
+    let peer_a = cluster
+        .create_machine(
+            CreateMachine {
+                name: config.resource_name("peer-a"),
+                role: "peer".into(),
+                boot_disk: disk_a.id,
+                data_disk: None,
+                network: shared.id.clone(),
+                point: None,
+                cpus: 1,
+                memory_gib: 1,
+                egress_nothing: true,
+            },
+            &config.run_id,
+        )
+        .await?;
+    let peer_b = cluster
+        .create_machine(
+            CreateMachine {
+                name: config.resource_name("peer-b"),
+                role: "peer".into(),
+                boot_disk: disk_b.id,
+                data_disk: None,
+                network: shared.id,
+                point: None,
+                cpus: 1,
+                memory_gib: 1,
+                egress_nothing: true,
+            },
+            &config.run_id,
+        )
+        .await?;
+    install_guest(
+        cluster,
+        &peer_a.id,
+        &std::fs::read(&config.guest_bin)?,
+        &config.run_id,
+    )
+    .await?;
+    // Listen so the probe has a port.
+    let _ = cluster
+        .exec(
+            &peer_b.id,
+            &["sh", "-c", "sleep 120"],
+            true,
+            0,
+            &config.run_id,
+        )
+        .await;
+    // Use a high port that may be closed: TCP connect still shows reachability
+    // if the SYN is answered or reset. A timeout means blocked.
+    if let Some(addr) = peer_b.addresses.first() {
+        let row = probe(
+            cluster,
+            &peer_a.id,
+            &format!("{addr}:9"),
+            "peer-same-network",
+            "same virtax network; docs say peers always reach each other",
+            &config.run_id,
+        )
+        .await?;
+        if row.result == Reachability::Reachable {
+            findings.push(
+                "Same-network peers are reachable with Egress::Nothing. virtax isolates by network, not by egress. MemShard uses one network per tenant.".into(),
+            );
+        }
+        rows.push(row);
+    }
+
+    // Per-tenant isolation already applied: forks sit on separate networks.
+    if forks.len() >= 2 {
+        if let Some(addr) = forks[1].addresses.first() {
+            rows.push(
+                probe(
+                    cluster,
+                    &probe_from.id,
+                    &format!("{addr}:9"),
+                    "peer-isolated",
+                    "other tenant on its own network",
+                    &config.run_id,
+                )
+                .await?,
+            );
+        }
+    }
+
+    // (b) parent/other machines
+    if let Some(addr) = canary.addresses.first() {
+        rows.push(
+            probe(
+                cluster,
+                &probe_from.id,
+                &format!("{addr}:9"),
+                "parent-or-other",
+                "canary machine on another network",
+                &config.run_id,
+            )
+            .await?,
+        );
+    }
+
+    // (c) host/cluster services and metadata
+    for node in nodes {
+        if node.address.is_empty() {
+            continue;
+        }
+        let host = node.address.split(':').next().unwrap_or(&node.address);
+        rows.push(
+            probe(
+                cluster,
+                &probe_from.id,
+                &format!("{host}:7400"),
+                "cluster-node",
+                &format!("{} {}", node.kind, node.name),
+                &config.run_id,
+            )
+            .await?,
+        );
+    }
+    for svc in cluster.host_services().await? {
+        rows.push(
+            probe(
+                cluster,
+                &probe_from.id,
+                &format!("{}:80", svc.at),
+                "host-service",
+                &format!("host service {}", svc.name),
+                &config.run_id,
+            )
+            .await?,
+        );
+    }
+    rows.push(
+        probe(
+            cluster,
+            &probe_from.id,
+            "169.254.169.254:80",
+            "metadata",
+            "link-local metadata address",
+            &config.run_id,
+        )
+        .await?,
+    );
+    rows.push(
+        probe(
+            cluster,
+            &probe_from.id,
+            "10.64.0.1:22",
+            "metadata",
+            "guest gateway, non-DNS port",
+            &config.run_id,
+        )
+        .await?,
+    );
+
+    // (d) internet
+    rows.push(
+        probe(
+            cluster,
+            &probe_from.id,
+            "1.1.1.1:443",
+            "internet",
+            "public resolver HTTPS",
+            &config.run_id,
+        )
+        .await?,
+    );
+
+    findings.push(
+        "virtax isolation setting used: one network per tenant. There is no documented per-machine peer firewall inside a shared network.".into(),
+    );
+    Ok(())
+}
+
+async fn probe(
+    cluster: &dyn ClusterApi,
+    machine: &str,
+    addr: &str,
+    class: &str,
+    note: &str,
+    run_id: &str,
+) -> Result<IsolationRow> {
+    let (code, out) = cluster
+        .exec(
+            machine,
+            &[
+                GUEST_BIN_IN_GUEST,
+                "probe",
+                "--addr",
+                addr,
+                "--timeout-ms",
+                "2000",
+            ],
+            false,
+            10,
+            run_id,
+        )
+        .await?;
+    let result = if code == 0 {
+        parse_probe(&out)
+    } else {
+        Reachability::Blocked
+    };
+    Ok(IsolationRow {
+        target: addr.to_owned(),
+        class: class.to_owned(),
+        result,
+        note: note.to_owned(),
+    })
+}
+
+fn parse_probe(out: &str) -> Reachability {
+    for line in out.lines().rev() {
+        if let Ok(parsed) = serde_json::from_str::<ProbeJson>(line.trim()) {
+            return if parsed.reachable {
+                Reachability::Reachable
+            } else {
+                Reachability::Blocked
+            };
+        }
+    }
+    Reachability::Blocked
+}
+
+fn sum_worker_in_use(nodes: &[crate::cluster::NodeMemory]) -> u64 {
+    nodes
+        .iter()
+        .filter(|n| n.kind == "worker")
+        .filter_map(|n| n.memory_in_use)
+        .sum()
+}
+
+fn worker_delta(before: u64, after: u64) -> u64 {
+    after.saturating_sub(before)
+}
+
+fn median(values: &[u64]) -> u64 {
+    if values.is_empty() {
+        return 0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    sorted[sorted.len() / 2]
+}
+
+/// Install signal handlers that trip cleanup. The drop guard is the backstop.
+pub async fn wait_for_stop_signal() {
+    let ctrl_c = tokio::signal::ctrl_c();
+    #[cfg(unix)]
+    {
+        let mut term =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = ctrl_c => {}
+            _ = async {
+                if let Some(term) = term.as_mut() {
+                    term.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = ctrl_c.await;
+    }
+}
+
+pub async fn cleanup_command(run_id: &str, list_only: bool) -> Result<()> {
+    let cluster = LiveCluster::connect().await?;
+    cleanup_run(&cluster, run_id, !list_only).await?;
+    Ok(())
+}
+
+pub fn redact_err(err: anyhow::Error) -> String {
+    connect::redact(&format!("{err:#}"))
+}

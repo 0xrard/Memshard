@@ -1,0 +1,81 @@
+//! Dry-run entry. This module never constructs [`crate::live::LiveCluster`]
+//! and never calls a mutating [`crate::cluster::ClusterApi`] method.
+
+use anyhow::Result;
+
+use crate::cluster::ClusterApi;
+use crate::config::RunConfig;
+use crate::plan;
+
+/// Print the plan. Creates nothing and opens no virtax connection.
+pub fn print_plan(config: &RunConfig) -> Result<()> {
+    print!("{}", plan::render(config));
+    Ok(())
+}
+
+/// Dry-run path used by tests: print the plan and never call `cluster`.
+/// Production dry-run does not construct a cluster at all.
+pub async fn dry_run_with_probe(config: &RunConfig, probe: &dyn ClusterApi) -> Result<()> {
+    if !config.dry_run {
+        anyhow::bail!("dry_run_with_probe requires a dry-run config");
+    }
+    print_plan(config)?;
+    if probe.mutations() != 0 {
+        anyhow::bail!("dry-run mutated the cluster");
+    }
+    if !probe.calls().is_empty() {
+        anyhow::bail!("dry-run made cluster calls");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::{ClusterApi, DryRunCluster};
+    use crate::config::{RunConfig, RunFlags, DEFAULT_DEADLINE_SECS, DEFAULT_IMAGE};
+    use std::path::PathBuf;
+
+    fn config() -> RunConfig {
+        RunConfig::from_flags(
+            RunFlags {
+                dry_run: true,
+                forks: 6,
+                try_eight: false,
+                dataset_gib: 2.0,
+                memory_gib: 6,
+                cpus: 2,
+                image: DEFAULT_IMAGE.into(),
+                guest_bin: Some(PathBuf::from("/tmp/memshard-guest")),
+                deadline_secs: DEFAULT_DEADLINE_SECS,
+                results_dir: PathBuf::from("results"),
+                run_id: Some("testrun1".into()),
+                ram_ratio_limit: 2.0,
+                dirty_fraction_limit: 0.15,
+                speedup_min: 5.0,
+                startup_limit_ms: 1000,
+            },
+            true,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn dry_run_makes_no_mutating_calls() {
+        let probe = DryRunCluster::new();
+        dry_run_with_probe(&config(), &probe).await.unwrap();
+        assert_eq!(probe.mutations(), 0);
+        assert!(probe.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dry_run_cluster_refuses_create() {
+        let probe = DryRunCluster::new();
+        let err = probe
+            .create_network("ms-testrun1-net", "testrun1", "loader")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("refused mutating call"));
+        assert_eq!(probe.mutations(), 1);
+    }
+}
