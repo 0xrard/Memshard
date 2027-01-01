@@ -147,49 +147,148 @@ Caveats for all of the above: one node, nested virtualization. The 2.5 GiB produ
 
 ## Quickstart on a single-node virtax cluster
 
+Run every command from the repository root. The guest binary resolves to `target/release/memshard-guest` (then `target/debug/memshard-guest`). From another directory, pass `--guest-bin` or set `MEMSHARD_GUEST_BIN`.
+
 Prerequisites:
 
 - Rust 1.100 or later (`rust-toolchain.toml` pins 1.101.0)
 - A virtax cluster that can pull `docker.io/library/debian:bookworm-slim`
-- `VIRTAX_API` and `VIRTAX_API_KEY`, or a `vx login` session
-- Worker free memory for the loader (or later, the tenants) plus a 2 GiB host reserve
+- Credentials: `VIRTAX_API` plus `VIRTAX_API_KEY`, or a `vx login` session
+- Worker free memory for the current phase plus a 2 GiB host reserve
 
-Never print `VIRTAX_API_KEY` or a session token. Dry-run creates nothing and does not open a virtax client.
+`Api::from_str` in the virtax SDK accepts exactly two forms:
+
+- The cluster's own API: a DNS name or an IP address, **without a port**. The control API on port **7400** is implied. Live runs used the bare host IP, for example `VIRTAX_API=203.0.113.10`.
+- The outside TLS endpoint: `https://` and a DNS name, without a port or a path, for example `VIRTAX_API=https://api.example.com`. `https://` plus an IP is rejected.
+
+`connect.rs` then uses `VIRTAX_API_KEY` if it is set. If the key is unset, it uses a `vx login` session from `~/.config/virtax/session.json` (or `$XDG_CONFIG_HOME/virtax/session.json`) when that session is for the same API. Never print `VIRTAX_API_KEY` or a session token. Dry-run creates nothing and does not open a virtax client.
+
+The default 2.5 GiB bench takes more than 10 minutes: from-scratch index build was about 6.5 minutes, and fair cold was about 49 s. With 4 GiB VMs it needs about 29 GiB free worker memory (6 tenants + the Point + a cold VM). For a quick try, use `--dataset-gib 0.5 --memory-gib 2` (validated at 6 and 8 tenants). Cold starts wait up to `--cold-health-secs` (default 300). Warm forks and wakes wait up to `--warm-health-secs` (default 15). On boxd, run long commands in `tmux` or `nohup`: `boxd machine exec` drops idle sessions.
+
+Query terms come from the synthetic vocabulary: `alpha`, `bravo`, `tenant`, `memory`, `search`, `invoice`, `region`, and the rest of the generator word list.
+
+### Try it
+
+1. Build:
 
 ```bash
 cargo build --release -p memshard-guest -p memshard
-./scripts/memshard.sh dry-run
 ```
 
-Live run, after credentials are set:
+2. Dry-run (creates nothing, needs no credentials):
 
 ```bash
-export VIRTAX_API='https://YOUR-API'   # or a bare IP on the cluster network
-export VIRTAX_API_KEY='...'            # never echo this
-./target/release/memshard --dry-run index build --dataset-gib 2.5
+./target/release/memshard --dry-run index build --dataset-gib 0.5 --memory-gib 2
+```
+
+3. Set the API. Use the cluster host IP that worked live. Read the key without echoing it:
+
+```bash
+export VIRTAX_API=203.0.113.10
+export VIRTAX_API_KEY="$(cat .virtax-state/api-key)"
+```
+
+   Or skip the key and use a current `vx login` session.
+
+4. Build a generation. Quick option:
+
+```bash
+./target/release/memshard index build --dataset-gib 0.5 --memory-gib 2
+```
+
+   Default size, if the worker has the memory:
+
+```bash
 ./target/release/memshard index build --dataset-gib 2.5 --memory-gib 4
+```
+
+5. Add a tenant:
+
+```bash
 ./target/release/memshard tenant add acme
+```
+
+6. Query it. `alpha` is in the synthetic vocabulary:
+
+```bash
 ./target/release/memshard query acme alpha
+```
+
+7. Serve HTTP, then curl from another shell:
+
+```bash
 ./target/release/memshard serve --listen 127.0.0.1:8080
-# then: curl 'http://127.0.0.1:8080/t/acme/query?q=alpha'
+curl 'http://127.0.0.1:8080/t/acme/query?q=alpha'
+```
+
+8. Status:
+
+```bash
 ./target/release/memshard status
-./target/release/memshard bench --tenants 6 --dataset-gib 2.5 --memory-gib 4 --load-secs 60
-./target/release/memshard refresh --dataset-gib 2.5
+```
+
+9. Remove everything this run created:
+
+```bash
 ./target/release/memshard down
 ```
 
 `scripts/memshard.sh` builds the binaries and runs dry-run unless you pass `live` and credentials are already present. It does not install virtax, Docker, or a cluster.
 
-### virtax on boxd.sh (proven install notes)
+### Reproduce the results
 
-These steps were used for the passing kill-test. They install a cluster; MemShard itself never runs them.
+These are separate from the try-it path. Use the 2.5 GiB size for the headline bench.
 
-1. Install `linux-headers` for the running kernel and `dkms`, then install virtax so `virtax_host` can build.
-2. Unmask `ssh.socket` and start `ssh.service`.
-3. Allow the virtax guest range through Docker's forwarding chain:
-   `iptables -I DOCKER-USER -s 10.64.0.0/10 -j ACCEPT` and the matching destination rule if your install needs it.
-4. Point the client at the cluster with a bare IP: `VIRTAX_API=<bare-ip>` (the cluster API on that address, not an `https://` URL).
-5. Run long jobs detached. `boxd machine exec` drops idle sessions, so a 2.5 GiB index build or a 60 s bench must not depend on that exec staying open. Use `nohup`, `tmux`, or the boxd equivalent, and write logs to a file.
+```bash
+./target/release/memshard bench --tenants 6 --dataset-gib 2.5 --memory-gib 4 --load-secs 60
+./target/release/memshard refresh --dataset-gib 2.5
+./target/release/memshard down
+```
+
+Quick bench, validated at 6 and 8 tenants:
+
+```bash
+./target/release/memshard bench --tenants 6 --dataset-gib 0.5 --memory-gib 2 --load-secs 30
+```
+
+### virtax on boxd.sh (copy-paste install that worked live)
+
+This installs a throwaway single-node cluster. MemShard never runs the installer and never edits `cluster.toml`. virtax **0.1.30** was used. Official one-server guide: [https://docs.virtax.dev/setup/install/one-server](https://docs.virtax.dev/setup/install/one-server). Example IP `203.0.113.10` and user `boxd` are placeholders.
+
+On your computer:
+
+```bash
+boxd new memshard-vx --vcpu 8 --memory 32G --delete-after 2h
+```
+
+Inside the machine, as `boxd`:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y dkms build-essential linux-headers-$(uname -r)
+sudo systemctl unmask ssh.socket ssh.service
+sudo systemctl enable --now ssh.service
+ssh-keygen -t ed25519 -N '' -f ~/.ssh/id_ed25519
+cat ~/.ssh/id_ed25519.pub >> ~/.ssh/authorized_keys
+chmod 600 ~/.ssh/authorized_keys
+sudo iptables -I DOCKER-USER -s 10.64.0.0/10 -j ACCEPT
+sudo iptables -I DOCKER-USER -d 10.64.0.0/10 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+curl -fsSL https://storage.googleapis.com/virtax-releases/install-virtax-install.sh | sh
+./virtax-install init --example single-node
+```
+
+`virtax-install` must SSH to `boxd@<eth0 ip>` with passwordless sudo. Put the machine's eth0 address in `cluster.toml` (replace the example `ubuntu@192.0.2.10` / `192.0.2.10`, and set `outside = "eth0"`):
+
+```bash
+IP=$(ip -4 -br addr show eth0 | awk '{print $3}' | cut -d/ -f1)
+sed -i "s/ubuntu@192.0.2.10/boxd@${IP}/g; s/192.0.2.10/${IP}/g; s/outside = \".*\"/outside = \"eth0\"/" cluster.toml
+./virtax-install up cluster.toml --dry-run
+./virtax-install up cluster.toml
+export VIRTAX_API="$IP"
+export VIRTAX_API_KEY="$(cat .virtax-state/api-key)"
+```
+
+The API key file is `.virtax-state/api-key`. The `export` above reads it without printing it. Do not `echo` `$VIRTAX_API_KEY`.
 
 ## Safety
 
