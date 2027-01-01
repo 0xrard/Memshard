@@ -33,12 +33,12 @@ MemShard kill-test plan
 Steps
   1. Connect only to the configured virtax API (skipped on dry-run).
   2. Check free worker memory against the largest sequential phase plus host reserve.
-  3. Create labelled networks, grow the loader boot disk so the dataset and index fit, start the loader. Command is sleep infinity with image args cleared.
+  3. Create labelled networks, grow the loader boot disk so the dataset and index fit, start the loader. Command is /bin/sleep with args infinity so the image CMD cannot be reused.
   4. Copy the guest binary in, generate the dataset, build a Tantivy RAM index, load it into process RAM, serve queries.
   5. Measure cold load on a fresh machine with a similarly grown boot disk, then delete that machine before forks.
   6. Capture a point of the loaded loader, wait until ready, delete the loader.
-  7. Start {forks} forks, each on its own network, Egress::Nothing. Wait until the serve port is up with /health (no index query), then capture smaps_rollup before the first query.
-  8. Fire the query workload from every tenant at once for {load} s; sample worker memory_in_use; gate RAM ratio on the peak.
+  7. Poll worker memory until memory_in_use settles, then refuse if free memory is below the forks phase. Take the RAM-ratio baseline from that settled sample. Start {forks} forks, each on its own network, Egress::Nothing. Wait until the serve port is up with /health (no index query), then capture smaps_rollup before the first query.
+  8. Fire the query workload from every tenant at once for {load} s; sample worker memory_in_use; gate RAM ratio on the peak minus the settled fork-phase baseline.
   9. Capture smaps_rollup again; gate dirty pages on the post-query minus post-start delta.
  10. Probe isolation: same-network peers, per-tenant peers, other machines, cluster nodes,
      host services, metadata, internet. Apply per-network isolation (virtax's setting).

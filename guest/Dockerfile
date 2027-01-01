@@ -6,8 +6,9 @@
 #   docker build -f guest/Dockerfile -t memshard-guest:killtest .
 #
 # The default harness path does not require this image: it boots
-# docker.io/library/debian:bookworm-slim and copies the guest binary in with
-# the virtax fs API. Use this image when you prefer a pre-baked guest.
+# docker.io/library/debian:bookworm-slim, starts `/bin/sleep infinity`, and
+# copies the guest binary in with the virtax fs API. Use this image when you
+# prefer a pre-baked guest.
 
 FROM docker.io/library/debian:bookworm-slim
 

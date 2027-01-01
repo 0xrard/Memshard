@@ -19,6 +19,7 @@ The recommended target is one 32 GiB single-node virtax cluster, including a vir
    - Phase peaks: loader 4 GiB; loader+cold 8 GiB; 6 forks 24 GiB; forks plus isolation extras 27 GiB.
    - Expected peak printed by the harness: **27 GiB allocated + 2 GiB reserve = 29 GiB**.
    - Cold load is deleted before forks. The loader is deleted after the point is captured. Isolation extras start only after the concurrent load measurement.
+   - After those deletes, worker `memory_in_use` can stay stale-high for a few seconds. The harness polls `cluster.nodes()` every 2 s for up to 60 s, logs every sample, and waits until `memory_in_use` stops decreasing for 3 samples (or the 60 s bound). Only then does it apply the forks capacity gate. The RAM-ratio baseline is that settled `memory_in_use`, not a reading taken immediately after remove.
    - Loader and cold boot disks are grown to `boot_disk_bytes` (12 GiB at the 2.5 GiB default) so the JSONL and Tantivy segments fit. Image disks otherwise stay near the image size.
 6. Build `memshard-guest` on a machine whose CPU architecture matches the cluster workers. The guest binary is dynamically linked against the build host's libc.
 7. You will not reuse a run id that still has leftover resources.
@@ -96,7 +97,7 @@ Interpret:
 
 1. **Loaded index RSS.** For a 2–3 GiB dataset the serve process must hold at least 1 GiB RSS after the index is copied into a RAM directory and warmed.
 2. **Dirty pages.** The baseline is taken after `/health` succeeds and before any query. The gate is the Private_Dirty **delta** (post-query minus that baseline) as a fraction of loaded index RSS. Default limit 15%. First-query dirtying is reported separately. Absolute Private_Dirty is printed as info: heap pages dirtied before the point stay Private_Dirty inside the guest even when the host shares them copy-on-write. The dirty and RAM gates are INVALID if any tenant has zero successful queries or the error rate is over 1%.
-3. **RAM ratio.** Peak worker `memory_in_use` sampled during the concurrent load, minus the pre-run baseline, divided by one loaded VM. Limit 2.0x. INVALID if fewer than 10 valid samples or the host-memory delta is `<= 0`. Other tenants on the same worker can skew the delta.
+3. **RAM ratio.** Peak worker `memory_in_use` sampled during the concurrent load, minus the settled fork-phase baseline, divided by one loaded VM. The baseline is taken only after loader and cold removal and after `memory_in_use` has settled. A stale high baseline would shrink the delta and make sharing look better than it is. Limit 2.0x. INVALID if fewer than 10 valid samples or the host-memory delta is `<= 0`. Other tenants on the same worker can skew the delta.
 4. **Timings.** Fork first query should be much faster than cold load. Fork startup should be under 1s. The report also prints p50/p99 query latency under the concurrent load.
 5. **Isolation.** Same-network peers may be reachable; that is a virtax fact. After per-tenant networks, peers, internet, cluster nodes, host services, and metadata must be blocked. A probe that fails to run is `Unknown` and fails the isolation check.
 

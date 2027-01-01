@@ -128,6 +128,28 @@ fn only_connect_opens_the_virtax_client() {
 }
 
 #[test]
+fn forks_capacity_waits_for_settled_worker_memory() {
+    let src = read("run.rs");
+    let remove = src
+        .find("cluster.remove_machine(&loader.id, &config.run_id)")
+        .expect("loader remove");
+    let settle = src
+        .find("wait_for_settled_worker_memory")
+        .expect("settle poll");
+    let forks_gate = src
+        .find("require_free_capacity(&settled.nodes, config, \"forks\")")
+        .expect("forks capacity gate");
+    assert!(
+        remove < settle && settle < forks_gate,
+        "forks capacity gate must run after the post-remove settle poll"
+    );
+    assert!(
+        src.contains("worker_delta(fork_baseline_used, peak_used)"),
+        "RAM ratio must use the settled fork-phase baseline"
+    );
+}
+
+#[test]
 fn live_deletes_are_guarded_by_assert_owned() {
     let src = read("live.rs");
     for name in [
@@ -152,8 +174,12 @@ fn live_deletes_are_guarded_by_assert_owned() {
         "machine remove must not delete disks except through guarded remove_disk"
     );
     assert!(
-        src.contains(".command([\"sleep\", \"infinity\"])") && src.contains(".args("),
-        "OCI create must set sleep infinity and clear image args"
+        src.contains(".command([\"/bin/sleep\"])") && src.contains(".args([\"infinity\"])"),
+        "OCI create must run /bin/sleep infinity with non-empty args so proto3 cannot drop them and reuse the image CMD"
+    );
+    assert!(
+        !src.contains(".args(std::iter::empty"),
+        "empty OCI args are omitted on the proto3 wire and do not clear the image CMD"
     );
 }
 

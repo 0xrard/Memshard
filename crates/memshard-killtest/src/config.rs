@@ -42,6 +42,28 @@ pub const INDEX_MEMORY_HEADROOM_GIB: u64 = 1;
 pub const MIN_VALID_MEMORY_SAMPLES: usize = 10;
 /// Workload error rate above this marks RAM and dirty gates INVALID.
 pub const MAX_WORKLOAD_ERROR_RATE: f64 = 0.01;
+/// After loader and cold machines are removed, worker `memory_in_use` can stay
+/// high until the cluster accounts for the freed guests. Poll this often.
+pub const CAPACITY_SETTLE_INTERVAL_SECS: u64 = 2;
+/// Upper bound on that settle poll.
+pub const CAPACITY_SETTLE_TIMEOUT_SECS: u64 = 60;
+/// `memory_in_use` is treated as settled after this many samples in a row that
+/// do not decrease.
+pub const CAPACITY_SETTLE_STABLE_SAMPLES: u32 = 3;
+
+/// Count consecutive samples where worker `memory_in_use` did not decrease.
+pub fn next_memory_stable_count(previous_used: Option<u64>, used: u64, stable: u32) -> u32 {
+    match previous_used {
+        Some(prev) if used < prev => 0,
+        Some(_) => stable.saturating_add(1),
+        None => 0,
+    }
+}
+
+/// True after [`CAPACITY_SETTLE_STABLE_SAMPLES`] non-decreasing samples.
+pub fn memory_in_use_settled(stable: u32) -> bool {
+    stable >= CAPACITY_SETTLE_STABLE_SAMPLES
+}
 
 /// Expected serve RSS for a dataset, using the audited 0.85x ratio.
 pub fn expected_index_rss_bytes(dataset_bytes: u64) -> u64 {
@@ -501,5 +523,36 @@ mod tests {
             memory_total: Some(10),
         }];
         assert_eq!(worker_free_bytes(&nodes).unwrap(), 8);
+    }
+
+    #[test]
+    fn memory_settle_resets_while_in_use_falls_then_needs_three_flat_samples() {
+        let mut stable = 0;
+        let mut prev = None;
+        // Stale high accounting after stop/remove, then the real drop.
+        for used in [8_u64, 6, 3, 2, 2, 2, 2] {
+            stable = next_memory_stable_count(prev, used, stable);
+            prev = Some(used);
+        }
+        assert!(memory_in_use_settled(stable));
+        assert_eq!(stable, 3);
+
+        let mut stable = 0;
+        let mut prev = None;
+        for used in [8_u64, 7, 6] {
+            stable = next_memory_stable_count(prev, used, stable);
+            prev = Some(used);
+            assert!(!memory_in_use_settled(stable));
+        }
+    }
+
+    #[test]
+    fn stale_high_baseline_would_shrink_the_ram_delta() {
+        let stale_high = 10_u64;
+        let settled = 4_u64;
+        let peak = 12_u64;
+        let stale_delta = peak.saturating_sub(stale_high);
+        let settled_delta = peak.saturating_sub(settled);
+        assert!(settled_delta > stale_delta);
     }
 }

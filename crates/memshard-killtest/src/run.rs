@@ -241,7 +241,14 @@ async fn run_live_phases(cluster: Arc<dyn ClusterApi>, config: &RunConfig) -> Re
     cluster.remove_machine(&loader.id, &config.run_id).await?;
 
     deadline.check("forks")?;
-    require_free_capacity(&cluster.nodes().await?, config, "forks")?;
+    // Cold is already gone. Loader removal can leave worker memory_in_use
+    // stale-high for a few seconds, which understates free memory and would
+    // also make a post-cleanup RAM baseline too high.
+    let settled =
+        wait_for_settled_worker_memory(cluster.as_ref(), config, "forks", &deadline).await?;
+    require_free_capacity(&settled.nodes, config, "forks")?;
+    let fork_baseline_used = settled.used;
+    println!("fork-phase RAM baseline: settled worker memory_in_use {fork_baseline_used} bytes");
     let mut forks = Vec::new();
     let mut startup_ms = Vec::new();
     let mut first_query_ms = Vec::new();
@@ -327,7 +334,11 @@ async fn run_live_phases(cluster: Arc<dyn ClusterApi>, config: &RunConfig) -> Re
     }
 
     let after_used = peak_used;
-    let host_ram = worker_delta(before_used, peak_used);
+    // Ratio uses the settled post-cleanup baseline, not the pre-run sample and
+    // not a stale-high reading taken immediately after stop/remove. A stale
+    // high baseline would shrink peak-minus-baseline and make sharing look
+    // better than it is.
+    let host_ram = worker_delta(fork_baseline_used, peak_used);
     let ram_ratio = if loaded_vm_bytes == 0 || host_ram == 0 {
         0.0
     } else {
@@ -383,6 +394,9 @@ async fn run_live_phases(cluster: Arc<dyn ClusterApi>, config: &RunConfig) -> Re
     findings.push(format!(
         "Loaded index RSS is {} KiB. Absolute fork Private_Dirty includes heap dirtied before the point and is reported as info only.",
         loaded_smaps.rss_kb
+    ));
+    findings.push(format!(
+        "RAM ratio uses peak worker memory_in_use during concurrent load minus the settled fork-phase baseline {fork_baseline_used} bytes, divided by one loaded VM. The baseline is taken only after memory_in_use has settled following loader and cold removal."
     ));
 
     if config.try_eight && config.forks < 8 {
@@ -444,7 +458,7 @@ async fn run_live_phases(cluster: Arc<dyn ClusterApi>, config: &RunConfig) -> Re
         isolation,
         findings,
         unverified: vec![
-            "This v3 harness was compiled without a second live cluster run; the numbers above exist only after a real run.".into(),
+            "This v5 harness was compiled without a live cluster run of this commit; the numbers above exist only after a real run.".into(),
         ],
     };
     print!("{}", report.render_table());
@@ -1209,6 +1223,73 @@ pub fn host_service_target(at: &str) -> String {
     format!("{at}:80")
 }
 
+struct SettledCapacity {
+    nodes: Vec<crate::cluster::NodeMemory>,
+    used: u64,
+}
+
+/// Poll `cluster.nodes()` until worker free memory covers `phase`, or
+/// `memory_in_use` stops decreasing for three samples, or 60 s pass.
+///
+/// The forks capacity gate and the RAM-ratio baseline both use the last
+/// sample. Polling continues until `memory_in_use` has settled even when an
+/// early sample already shows enough free memory: a stale high baseline would
+/// shrink the later peak-minus-baseline delta.
+async fn wait_for_settled_worker_memory(
+    cluster: &dyn ClusterApi,
+    config: &RunConfig,
+    phase: &str,
+    deadline: &Deadline,
+) -> Result<SettledCapacity> {
+    let needed = crate::config::phase_free_needed(config, phase);
+    let started = Instant::now();
+    let timeout = Duration::from_secs(crate::config::CAPACITY_SETTLE_TIMEOUT_SECS);
+    let interval = Duration::from_secs(crate::config::CAPACITY_SETTLE_INTERVAL_SECS);
+    let mut previous_used = None;
+    let mut stable = 0_u32;
+    let mut sample_n = 0_u32;
+    loop {
+        deadline.check("capacity settle")?;
+        let nodes = cluster.nodes().await?;
+        sample_n = sample_n.saturating_add(1);
+        let used_sample = worker_in_use_sample(&nodes);
+        let free = crate::config::worker_free_bytes(&nodes)?;
+        match used_sample {
+            Some(used) => println!(
+                "capacity settle ({phase}) sample {sample_n}: memory_in_use {used} bytes; free {free} bytes; need {needed} bytes"
+            ),
+            None => println!(
+                "capacity settle ({phase}) sample {sample_n}: memory_in_use unavailable; free {free} bytes; need {needed} bytes"
+            ),
+        }
+        if let Some(used) = used_sample {
+            stable = crate::config::next_memory_stable_count(previous_used, used, stable);
+            previous_used = Some(used);
+        }
+        let settled = crate::config::memory_in_use_settled(stable);
+        let timed_out = started.elapsed() >= timeout;
+        if free >= needed {
+            println!(
+                "capacity settle ({phase}) sample {sample_n}: free memory already covers this phase; still waiting for memory_in_use to settle before the RAM-ratio baseline"
+            );
+        }
+        if settled {
+            println!("capacity settle ({phase}): memory_in_use settled after {sample_n} samples");
+            let used = used_sample.unwrap_or_else(|| sum_worker_in_use(&nodes));
+            return Ok(SettledCapacity { nodes, used });
+        }
+        if timed_out {
+            println!(
+                "capacity settle ({phase}): timed out after {}s; using last sample",
+                timeout.as_secs()
+            );
+            let used = used_sample.unwrap_or_else(|| sum_worker_in_use(&nodes));
+            return Ok(SettledCapacity { nodes, used });
+        }
+        tokio::time::sleep(interval).await;
+    }
+}
+
 fn require_free_capacity(
     nodes: &[crate::cluster::NodeMemory],
     config: &RunConfig,
@@ -1314,5 +1395,14 @@ mod tests {
         assert_eq!(host_service_target("svc.internal"), "svc.internal:80");
         assert_eq!(host_service_target("2001:db8::1"), "[2001:db8::1]:80");
         assert_eq!(host_service_target("[2001:db8::1]"), "[2001:db8::1]:80");
+    }
+
+    #[test]
+    fn settled_ram_delta_uses_the_lower_baseline() {
+        let peak = 20_u64;
+        let stale_high = 12_u64;
+        let settled = 5_u64;
+        assert_eq!(super::worker_delta(stale_high, peak), 8);
+        assert_eq!(super::worker_delta(settled, peak), 15);
     }
 }

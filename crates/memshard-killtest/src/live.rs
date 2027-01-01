@@ -331,10 +331,16 @@ impl ClusterApi for LiveCluster {
                 .machines()
                 .create_oci(spec.boot_disk.as_str(), size)
                 .name(&spec.name)
-                .command(["sleep", "infinity"])
-                // debian:bookworm-slim CMD is ["bash"]. command() replaces the
-                // program but leaves image args unless args() overrides them.
-                .args(std::iter::empty::<&str>())
+                // virtax maps command() to the image entrypoint and args() to
+                // the image CMD. debian:bookworm-slim has no entrypoint and
+                // CMD ["bash"]. Run.command and Run.args are proto3 repeated
+                // strings, so an empty args([]) is omitted on the wire and the
+                // cluster treats args as unset, then fills CMD ["bash"].
+                // `sleep infinity bash` exits (extra operand) and the machine
+                // stops. Non-empty args replace that CMD. /bin/sleep is used
+                // so a thin image PATH cannot hide the binary.
+                .command(["/bin/sleep"])
+                .args(["infinity"])
                 .net(net);
             for (k, v) in Self::labels(run_id, &spec.role) {
                 builder = builder.label(k, v);
@@ -348,7 +354,7 @@ impl ClusterApi for LiveCluster {
             )
             .await?
         };
-        let info = machine_info(machine);
+        let mut info = machine_info(machine);
         confirm_created(
             ResourceKind::Machine,
             &info.id,
@@ -356,6 +362,19 @@ impl ClusterApi for LiveCluster {
             &info.labels,
             run_id,
         )?;
+        if spec.point.is_none() {
+            // wait() returns at the first Running sample. A keep-alive that
+            // exits immediately can still be Running for that sample and
+            // Stopped before the guest upload.
+            info = self.get_machine(&info.id).await?;
+            if info.phase != Phase::Running.to_string() {
+                bail!(
+                    "OCI machine {} is {} after start; /bin/sleep infinity must stay running",
+                    info.name,
+                    info.phase
+                );
+            }
+        }
         Ok(info)
     }
 

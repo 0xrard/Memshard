@@ -31,6 +31,7 @@ DuckDB in-memory analytics is a strong product fit, but even read-only SQL can a
 - `--forks 6`
 - `--load-secs 60`
 - Sequential phases: cold VM deleted before forks; loader deleted after the point; isolation extras after the RAM measurement.
+- After loader and cold removal, the harness polls worker `memory_in_use` every 2 s for up to 60 s until the reading settles, then applies the forks capacity gate. The RAM-ratio baseline is that settled sample.
 - Loader and cold boot disks are grown so the dataset and index fit. virtax image disks otherwise stay near the image size.
 - Expected peak: 27 GiB allocated (6×4 + 3) plus 2 GiB host reserve = **29 GiB**.
 
@@ -64,7 +65,7 @@ Optional pre-baked guest image (package/image work happens only at build time):
 docker build -f guest/Dockerfile -t memshard-guest:killtest .
 ```
 
-The default run does **not** need that image. The harness boots Debian slim and copies `memshard-guest` in with the virtax fs API.
+The default run does **not** need that image. The harness boots Debian slim and copies `memshard-guest` in with the virtax fs API. OCI machines run `/bin/sleep infinity` so Debian `CMD ["bash"]` cannot stop the VM.
 
 ## Credentials and endpoint
 
@@ -141,7 +142,7 @@ All of these are official `virtax` 0.1.29 APIs:
 | Network | `Client::networks().create().name().label()` |
 | Boot disk | `Client::disks().from_image().name().label().wait()`, then `DiskHandle::grow` for loader and cold disks |
 | Disk copy | `DiskHandle::copy().name().label().wait()` |
-| Loader / cold / canary | `Machines::create_oci(...).command(["sleep","infinity"]).args([]).net(Net::new("eth0", net).egress(...)).wait()` |
+| Loader / cold / canary | `Machines::create_oci(...).command(["/bin/sleep"]).args(["infinity"]).net(Net::new("eth0", net).egress(...)).wait()` |
 | Point | `MachineHandle::capture().name().label().wait()` |
 | Fork | `Machines::create_from_point(point, boot).net(...egress(Egress::Nothing)).wait()` |
 | Guest files / exec | `MachineHandle::fs().write`, `MachineHandle::exec` |
@@ -152,7 +153,7 @@ Hibernate is not required for this kill-test. The Point is captured from a runni
 
 ## What this environment could not verify
 
-This v3 harness was built and unit-tested **without a second live cluster run**. The following stay unverified until you run it:
+This v5 harness was built and unit-tested **without a live cluster run of this commit**. The following stay unverified until you run it:
 
 - Real Point capture, copy-on-write RAM sharing, and fork startup times at a 2.5 GiB dataset
 - Peak worker `memory_in_use` during a 60 s concurrent load
