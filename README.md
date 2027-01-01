@@ -69,33 +69,41 @@ flowchart LR
 
 The guest query server binds `127.0.0.1:18080`. The router and `memshard query` reach it with virtax exec, so the tenant network does not expose the search port.
 
-## Measured kill-test results
+## Headline result: 2.5 GiB MemShard bench
 
-These numbers are from the v6 kill-test, not from a later `memshard bench` run. They were collected on a real single-node virtax 0.1.30 cluster installed inside a boxd.sh machine.
+Re-validation of `fcb73c4` on 1 Jan 2027, virtax 0.1.30, single node, nested virtualization, boxd 8 vCPU / 32 GiB. Command: `memshard bench --tenants 6 --dataset-gib 2.5 --memory-gib 4 --load-secs 60`. Verdict: **PASS**. Cleanup left 0 resources.
 
 | Item | Value |
 | --- | --- |
-| Run id | `6b375e6f-1a3caa62` |
-| Cluster | virtax 0.1.30, single node, nested virt in boxd.sh |
-| Dataset / VMs | 2.5 GiB dataset, 4 GiB VMs, 6 forks |
-| Loaded index RSS | 2.09 GiB |
-| Host RAM vs one VM | **1.035x** pre-run baseline (gating) / 0.901x settled, under 60 s concurrent load from all tenants |
-| Dirty-page delta | max 828 KiB per fork (0.038%); first query 0 |
-| Queries | 30,274 queries, 0 errors, p50 ~11.4 ms, p99 ~16.5 ms |
-| Fork start | max 754 ms |
-| First query | 105 ms |
-| Cold first query | 406 s, **not a fair comparison**: that cold path included dataset generation and index build |
-| Isolation | PASS. One network per tenant. Same-network peers stay reachable by virtax design. |
+| Loaded index RSS | 2,165,316 KiB |
+| One loaded VM host delta | 4,619,104,256 B |
+| Host RAM vs one VM | **1.162x** gated on pre-run baseline (5,368,741,888 B; 60/60 valid samples) / 1.000x settled |
+| Fair cold (prebuilt index from disk into RAM) | 48,853 ms |
+| From-scratch cold (generate + index + first query; not a fair comparison) | 392,029 ms |
+| Fork start max | 686 ms (680, 527, 492, 488, 478, 483) |
+| First query max | 154 ms (317x faster than fair cold; 58x including fork start) |
+| Queries | 29,905 in 60 s, 0 errors |
+| Latency | p50 11.33–11.41 ms, p99 17.89–18.65 ms |
+| Dirty pages | first-query max 844 KiB; dirty delta max 1,672 KiB (0.08% of index) |
+| Isolation | PASS. Other tenant and internet blocked. |
 
-Caveats: one node, nested virtualization, six tenants. Host RAM ratios use worker `memory_in_use` after a 25 s settle window, and the gate uses the higher of the pre-run and settled ratios.
+Host RAM ratios use worker `memory_in_use`. The gate uses the higher of the pre-run and settled ratios.
 
-`memshard bench` adds the fair cold path: boot a fresh VM from a copy of the captured index disk and load that prebuilt index into RAM.
+### Refresh under load
 
-## MemShard live validation
+`refresh --dataset-gib 0.5 --drain-secs 3`, 2 tenants, 4 concurrent HTTP workers through `memshard serve`: **14,119 / 14,119 HTTP 200**, 0 errors, over 77.45 s covering the full 73,536 ms refresh. New gen-2 forks started in 360 ms and 415 ms. Router latency p50 20.87 ms, p99 45.40 ms. Logical tenant names were preserved. An earlier pre-fix run had 1 failed query out of 580; that race was found and fixed.
 
-These numbers are from `memshard` at commit `56d2a95`, run on 1 Jan 2027 against a real virtax 0.1.30 single-node cluster on a boxd machine with 8 vCPU and 32 GiB, nested virtualization. They are product-control-plane measurements, separate from the v6 kill-test table above.
+### Hibernate / wake (`serve --idle-secs 15`)
 
-### `memshard bench`, 6 tenants, 0.5 GiB dataset, 2 GiB VMs, 30 s load
+Worker `memory_in_use` fell from 6,402,830,336 B to 2,670,280,704 B, about 3.48 GiB reclaimed. Wake-on-query took 427 ms versus 26 ms for a warm query. Selective wake was verified.
+
+Total validation cost on boxd was about **$0.35**.
+
+## Supporting evidence
+
+### 0.5 GiB product bench, 6 tenants, 2 GiB VMs, 30 s
+
+Earlier live run on the same class of cluster, before the 2.5 GiB re-validation.
 
 | Item | Value |
 | --- | --- |
@@ -108,7 +116,7 @@ These numbers are from `memshard` at commit `56d2a95`, run on 1 Jan 2027 against
 | Host RAM vs one VM | **1.569x** pre-run baseline (gating) / 1.454x settled |
 | Isolation | PASS |
 
-### `memshard bench`, 8 tenants, same dataset and VM size
+### 0.5 GiB product bench, 8 tenants, same dataset and VM size
 
 | Item | Value |
 | --- | --- |
@@ -120,15 +128,22 @@ These numbers are from `memshard` at commit `56d2a95`, run on 1 Jan 2027 against
 | Host RAM vs one VM | **1.400x** pre-run baseline / 1.305x settled |
 | Isolation | PASS |
 
-### Hibernate / wake (`serve --idle-secs 15`)
+### v6 kill-test
 
-Both tenants hibernated. Worker `memory_in_use` fell from 4.27 GiB to 2.55 GiB, about 1.72 GiB reclaimed. Wake-on-query took 410 ms wall time versus 32 ms for a warm query. Selective wake was verified: querying one tenant woke that tenant only.
+These numbers are from the earlier kill-test harness, run id `6b375e6f-1a3caa62`, on a real single-node virtax 0.1.30 cluster inside a boxd.sh machine. Dataset 2.5 GiB, 4 GiB VMs, 6 forks.
 
-### Refresh and the 2.5 GiB bench
+| Item | Value |
+| --- | --- |
+| Loaded index RSS | 2.09 GiB |
+| Host RAM vs one VM | **1.035x** pre-run baseline (gating) / 0.901x settled, under 60 s concurrent load |
+| Dirty-page delta | max 828 KiB per fork (0.038%); first query 0 |
+| Queries | 30,274 queries, 0 errors, p50 ~11.4 ms, p99 ~16.5 ms |
+| Fork start | max 754 ms |
+| First query | 105 ms |
+| Cold first query | 406 s, **not a fair comparison**: that cold path included dataset generation and index build |
+| Isolation | PASS. One network per tenant. Same-network peers stay reachable by virtax design. |
 
-The pre-fix refresh run completed with **1 failed query out of 580** during rollover. Refresh drain, atomic state writes, and in-memory last-query tracking are **fixed after validation; re-validation pending**.
-
-`bench --tenants 6 --dataset-gib 2.5 --memory-gib 4` failed on `56d2a95` because fair cold health waited only about 10–14 s, which is shorter than loading a 2.5 GiB prebuilt index from disk into RAM. Cold health now waits up to 300 s by default (`--cold-health-secs`). **The 2.5 GiB bench will be re-run after that fix.** No 2.5 GiB product-bench numbers are reported here.
+Caveats for all of the above: one node, nested virtualization. The 2.5 GiB product bench used six tenants.
 
 ## Quickstart on a single-node virtax cluster
 
@@ -187,7 +202,7 @@ These steps were used for the passing kill-test. They install a cluster; MemShar
 
 ## Limitations
 
-- Single-node measurements only, including the nested boxd.sh run above.
+- Single-node measurements only, including the nested boxd runs above.
 - The guest query port stays on localhost; remote clients go through `memshard serve` or `memshard query`.
 - Tenant names are `[a-z0-9-]`, 1 to 24 characters.
 - Same-network peers are reachable. Isolation depends on one network per tenant.
@@ -195,7 +210,7 @@ These steps were used for the passing kill-test. They install a cluster; MemShar
 - Fair cold still pays VM boot plus loading the prebuilt index into RAM. It does not include dataset generation.
 - Refresh needs room for the old tenants plus one extra VM (loader, then one replacement). It does not start every new tenant before removing the old ones.
 - After hibernate, do not trust guest wall-clock time. MemShard health and query paths wait on monotonic timeouts.
-- Refresh re-validation and the 2.5 GiB product bench are still pending after the fixes in this tree.
+- Eight tenants at 4 GiB each did not fit on this worker. virtax's default 1x nominal overcommit caps the 31.4 GiB worker at 6×4 GiB + 4 GiB point = 28 GiB committed, even though physical RAM still had more than 24 GiB free. That is a scheduler admission limit, not memory pressure. The cap is the `overcommit` setting in `cluster.toml`. MemShard did not change it. The 0.5 GiB run did reach 8 tenants, at 1.40x host RAM versus one VM.
 - This tree's unit tests do not replace a live cluster run of `memshard bench`.
 
 ## License
