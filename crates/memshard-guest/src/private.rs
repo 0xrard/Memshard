@@ -61,7 +61,7 @@ pub struct Overlay {
 impl Overlay {
     #[cfg(test)]
     pub fn open(jsonl: &Path) -> Result<Self> {
-        Self::open_with_trim(jsonl, true)
+        Self::open_with_trim(jsonl, false)
     }
 
     pub fn open_with_trim(jsonl: &Path, ingest_trim: bool) -> Result<Self> {

@@ -1,0 +1,72 @@
+{
+  "max_tenants_reached": 69,
+  "refusal_reason": "sweep stopped: virtax refused capacity at 70 tenants after reaching 69: no worker has room for the machine (why every worker lacks memory with its put-away file: worker-0 has given 69.0 GiB of the 29.4 GiB it lets its machines hold and its put-away file of 40.0 GiB and the machine needs 1.0 GiB)",
+  "baseline_bytes": 3107762176,
+  "one_loaded_vm_bytes": 930320384,
+  "rows": [
+    {
+      "tenants": 16,
+      "host_memory_in_use": 4038082560,
+      "baseline_bytes": 3107762176,
+      "net_bytes": 930320384,
+      "one_loaded_vm_bytes": 930320384,
+      "ratio_vs_one_loaded_vm": 1.0,
+      "nominal_promised_bytes": 17179869184,
+      "memory_sample_count": 32,
+      "memory_sample_min": 4038082560,
+      "memory_sample_max": 4038082560,
+      "first_query_max_ms": 82,
+      "p50_us": 7324,
+      "p99_us": 61569,
+      "errors": 0
+    },
+    {
+      "tenants": 32,
+      "host_memory_in_use": 5158690816,
+      "baseline_bytes": 3107762176,
+      "net_bytes": 2050928640,
+      "one_loaded_vm_bytes": 930320384,
+      "ratio_vs_one_loaded_vm": 2.2045401511916136,
+      "nominal_promised_bytes": 34359738368,
+      "memory_sample_count": 32,
+      "memory_sample_min": 4038082560,
+      "memory_sample_max": 5158690816,
+      "first_query_max_ms": 82,
+      "p50_us": 17526,
+      "p99_us": 105386,
+      "errors": 0
+    },
+    {
+      "tenants": 48,
+      "host_memory_in_use": 5158690816,
+      "baseline_bytes": 3107762176,
+      "net_bytes": 2050928640,
+      "one_loaded_vm_bytes": 930320384,
+      "ratio_vs_one_loaded_vm": 2.2045401511916136,
+      "nominal_promised_bytes": 51539607552,
+      "memory_sample_count": 32,
+      "memory_sample_min": 5158690816,
+      "memory_sample_max": 5158690816,
+      "first_query_max_ms": 86,
+      "p50_us": 28781,
+      "p99_us": 158480,
+      "errors": 0
+    },
+    {
+      "tenants": 64,
+      "host_memory_in_use": 6285537280,
+      "baseline_bytes": 3107762176,
+      "net_bytes": 3177775104,
+      "one_loaded_vm_bytes": 930320384,
+      "ratio_vs_one_loaded_vm": 3.4157857429038123,
+      "nominal_promised_bytes": 68719476736,
+      "memory_sample_count": 32,
+      "memory_sample_min": 6285537280,
+      "memory_sample_max": 6285537280,
+      "first_query_max_ms": 86,
+      "p50_us": 39305,
+      "p99_us": 224006,
+      "errors": 0
+    }
+  ]
+}

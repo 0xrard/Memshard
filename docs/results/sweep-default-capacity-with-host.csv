@@ -1,0 +1,3 @@
+tenants,host_memory_in_use,baseline_bytes,net_bytes,one_loaded_vm_bytes,ratio_vs_one_loaded_vm,nominal_promised_bytes,memory_sample_count,memory_sample_min,memory_sample_max,first_query_max_ms,p50_us,p99_us,errors,host_used_bytes,host_used_sample_count,host_used_min_bytes,host_used_max_bytes,host_mem_total_bytes
+28,4968562688,3002142720,1966419968,1230131200,1.598545,30064771072,32,4232273920,4968562688,60,14959,91503,0,4974157824,8,4914765824,5003595776,33678450688
+30,4968562688,3002142720,1966419968,1230131200,1.598545,32212254720,32,4968562688,4968562688,60,15972,104737,0,5083455488,7,5063880704,5096009728,33678450688

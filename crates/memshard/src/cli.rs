@@ -33,10 +33,10 @@ pub struct Cli {
     #[arg(long, global = true, default_value_t = 15)]
     pub warm_health_secs: u64,
     /// After each private ingest commit, sync, drop guest caches, and fstrim.
-    /// Pass `--ingest-trim false` to compare without the extra trim.
-    #[arg(long, global = true, default_value_t = true, action = clap::ArgAction::Set)]
+    /// Default off: live runs showed trim raised host VMM memory.
+    #[arg(long, global = true)]
     pub ingest_trim: bool,
-    /// Disable ingest trim. Equivalent to `--ingest-trim false`.
+    /// Keep ingest trim off. This is the default.
     #[arg(long, global = true)]
     pub no_ingest_trim: bool,
     #[command(subcommand)]

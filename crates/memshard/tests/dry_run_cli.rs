@@ -125,7 +125,6 @@ fn dry_run_bench_and_down_create_nothing() {
             "--run-id",
             "testrun1",
             "--ingest-trim",
-            "false",
             "status",
         ],
         vec![

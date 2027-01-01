@@ -58,10 +58,10 @@ enum Command {
         /// Append-only private JSONL on the tenant disk.
         #[arg(long, default_value = private::DEFAULT_JSONL)]
         private_jsonl: PathBuf,
-        /// After each ingest commit, sync, drop caches, and fstrim.
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        /// After each ingest commit, sync, drop caches, and fstrim. Default off.
+        #[arg(long)]
         ingest_trim: bool,
-        /// Disable ingest trim. Equivalent to `--ingest-trim false`.
+        /// Keep ingest trim off. This is the default.
         #[arg(long)]
         no_ingest_trim: bool,
     },

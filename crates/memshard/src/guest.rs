@@ -137,7 +137,7 @@ pub async fn prepare_index(
     Ok(())
 }
 
-static INGEST_TRIM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static INGEST_TRIM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn set_ingest_trim(enabled: bool) {
     INGEST_TRIM.store(enabled, std::sync::atomic::Ordering::SeqCst);
@@ -160,9 +160,9 @@ pub async fn start_server_from(
     wait_guest_ready(cluster, machine, run_id).await?;
     let listen = format!("127.0.0.1:{QUERY_PORT}");
     let trim = if ingest_trim_enabled() {
-        "--ingest-trim=true"
+        "--ingest-trim"
     } else {
-        "--ingest-trim=false"
+        "--no-ingest-trim"
     };
     let (code, out) = cluster
         .exec(
@@ -319,5 +319,15 @@ mod tests {
         assert_eq!(health_timeout_secs(HealthKind::Cold, 0, 15), 1);
         assert_eq!(DEFAULT_COLD_HEALTH_SECS, 300);
         assert_eq!(DEFAULT_WARM_HEALTH_SECS, 15);
+    }
+
+    #[test]
+    fn ingest_trim_defaults_off() {
+        assert!(!ingest_trim_enabled());
+        let src = include_str!("cli.rs");
+        assert!(src.contains("Default off"));
+        assert!(src.contains("pub ingest_trim: bool"));
+        let guest = include_str!("../../memshard-guest/src/main.rs");
+        assert!(guest.contains("Default off"));
     }
 }

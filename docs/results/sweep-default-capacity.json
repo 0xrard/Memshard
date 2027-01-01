@@ -1,0 +1,40 @@
+{
+  "max_tenants_reached": 30,
+  "refusal_reason": "sweep stopped: virtax refused capacity at 31 tenants after reaching 30: no worker has room for the machine (why every worker lacks memory it may still give: worker-0 has given 31.0 GiB (1.0 GiB of it the memory of the points its machines start from) of the 31.4 GiB it may give (31.4 GiB times 1) and the machine needs 1.0 GiB)",
+  "baseline_bytes": 3002142720,
+  "one_loaded_vm_bytes": 1230131200,
+  "rows": [
+    {
+      "tenants": 28,
+      "host_memory_in_use": 4968562688,
+      "baseline_bytes": 3002142720,
+      "net_bytes": 1966419968,
+      "one_loaded_vm_bytes": 1230131200,
+      "ratio_vs_one_loaded_vm": 1.5985449096811788,
+      "nominal_promised_bytes": 30064771072,
+      "memory_sample_count": 32,
+      "memory_sample_min": 4232273920,
+      "memory_sample_max": 4968562688,
+      "first_query_max_ms": 60,
+      "p50_us": 14959,
+      "p99_us": 91503,
+      "errors": 0
+    },
+    {
+      "tenants": 30,
+      "host_memory_in_use": 4968562688,
+      "baseline_bytes": 3002142720,
+      "net_bytes": 1966419968,
+      "one_loaded_vm_bytes": 1230131200,
+      "ratio_vs_one_loaded_vm": 1.5985449096811788,
+      "nominal_promised_bytes": 32212254720,
+      "memory_sample_count": 32,
+      "memory_sample_min": 4968562688,
+      "memory_sample_max": 4968562688,
+      "first_query_max_ms": 60,
+      "p50_us": 15972,
+      "p99_us": 104737,
+      "errors": 0
+    }
+  ]
+}
