@@ -16,8 +16,8 @@ use crate::connect;
 use crate::live::LiveCluster;
 use crate::report::{KillTestReport, MemoryReport, TenantLatency, Timings};
 use crate::thresholds::{
-    dirty_check, invalidate_check, isolation_check, loaded_rss_check, ram_ratio_check, speed_check,
-    startup_check, workload_check, DirtySample, IsolationRow, Reachability,
+    dirty_check, invalidate_check, isolation_check, loaded_rss_check, ram_ratio_check_both,
+    speed_check, startup_check, workload_check, DirtySample, IsolationRow, Reachability,
 };
 use crate::verdict::Verdict;
 
@@ -248,7 +248,10 @@ async fn run_live_phases(cluster: Arc<dyn ClusterApi>, config: &RunConfig) -> Re
         wait_for_settled_worker_memory(cluster.as_ref(), config, "forks", &deadline).await?;
     require_free_capacity(&settled.nodes, config, "forks")?;
     let fork_baseline_used = settled.used;
-    println!("fork-phase RAM baseline: settled worker memory_in_use {fork_baseline_used} bytes");
+    let baseline_settled = settled.settled;
+    println!(
+        "fork-phase RAM baseline: worker memory_in_use {fork_baseline_used} bytes; settled={baseline_settled}"
+    );
     let mut forks = Vec::new();
     let mut startup_ms = Vec::new();
     let mut first_query_ms = Vec::new();
@@ -334,15 +337,26 @@ async fn run_live_phases(cluster: Arc<dyn ClusterApi>, config: &RunConfig) -> Re
     }
 
     let after_used = peak_used;
-    // Ratio uses the settled post-cleanup baseline, not the pre-run sample and
-    // not a stale-high reading taken immediately after stop/remove. A stale
-    // high baseline would shrink peak-minus-baseline and make sharing look
-    // better than it is.
-    let host_ram = worker_delta(fork_baseline_used, peak_used);
-    let ram_ratio = if loaded_vm_bytes == 0 || host_ram == 0 {
+    // Report both definitions. A stale high post-removal baseline shrinks (a).
+    // The pre-run baseline includes point retention. Gate on the higher ratio.
+    let host_ram_settled = worker_delta(fork_baseline_used, peak_used);
+    let host_ram_prerun = worker_delta(before_used, peak_used);
+    let ram_ratio_settled = if loaded_vm_bytes == 0 {
         0.0
     } else {
-        host_ram as f64 / loaded_vm_bytes as f64
+        host_ram_settled as f64 / loaded_vm_bytes as f64
+    };
+    let ram_ratio_prerun = if loaded_vm_bytes == 0 {
+        0.0
+    } else {
+        host_ram_prerun as f64 / loaded_vm_bytes as f64
+    };
+    let (ram_ratio, ram_ratio_gated_on) =
+        crate::config::conservative_ram_ratio(ram_ratio_settled, ram_ratio_prerun);
+    let host_ram = if ram_ratio_gated_on == "settled post-removal baseline" {
+        host_ram_settled
+    } else {
+        host_ram_prerun
     };
 
     deadline.check("isolation")?;
@@ -396,7 +410,7 @@ async fn run_live_phases(cluster: Arc<dyn ClusterApi>, config: &RunConfig) -> Re
         loaded_smaps.rss_kb
     ));
     findings.push(format!(
-        "RAM ratio uses peak worker memory_in_use during concurrent load minus the settled fork-phase baseline {fork_baseline_used} bytes, divided by one loaded VM. The baseline is taken only after memory_in_use has settled following loader and cold removal."
+        "RAM ratios: settled post-removal baseline {fork_baseline_used} B -> {ram_ratio_settled:.3}x; pre-run baseline {before_used} B -> {ram_ratio_prerun:.3}x. Gate uses the higher ratio ({ram_ratio:.3}x, {ram_ratio_gated_on}). Baseline settled={baseline_settled}."
     ));
 
     if config.try_eight && config.forks < 8 {
@@ -408,12 +422,14 @@ async fn run_live_phases(cluster: Arc<dyn ClusterApi>, config: &RunConfig) -> Re
     let first_query = median(&first_query_ms);
     let workload = workload_check(&load_latency);
     let mut dirty_gate = dirty_check(&dirty, loaded_smaps.rss_kb, config.dirty_fraction_limit);
-    let mut ram_gate = ram_ratio_check(
-        host_ram,
+    let mut ram_gate = ram_ratio_check_both(
+        host_ram_settled,
+        host_ram_prerun,
         loaded_vm_bytes,
         config.ram_ratio_limit,
         load_samples.len(),
         failed_samples as usize,
+        baseline_settled,
     );
     if !workload.pass {
         dirty_gate = invalidate_check(dirty_gate, "query workload was not trustworthy");
@@ -446,6 +462,13 @@ async fn run_live_phases(cluster: Arc<dyn ClusterApi>, config: &RunConfig) -> Re
             one_loaded_vm_bytes: loaded_vm_bytes,
             host_ram_with_forks_bytes: host_ram,
             ram_ratio,
+            ram_ratio_settled,
+            ram_ratio_prerun,
+            ram_ratio_gated_on: ram_ratio_gated_on.into(),
+            host_ram_settled_bytes: host_ram_settled,
+            host_ram_prerun_bytes: host_ram_prerun,
+            fork_baseline_settled_bytes: fork_baseline_used,
+            ram_baseline_settled: baseline_settled,
             loaded_rss_kb: loaded_smaps.rss_kb,
             dirty,
             worker_memory_in_use_before: before_used.max(before_totals),
@@ -458,7 +481,7 @@ async fn run_live_phases(cluster: Arc<dyn ClusterApi>, config: &RunConfig) -> Re
         isolation,
         findings,
         unverified: vec![
-            "This v5 harness was compiled without a live cluster run of this commit; the numbers above exist only after a real run.".into(),
+            "This v6 harness was compiled without a live cluster run of this commit; the numbers above exist only after a real run.".into(),
         ],
     };
     print!("{}", report.render_table());
@@ -1226,15 +1249,30 @@ pub fn host_service_target(at: &str) -> String {
 struct SettledCapacity {
     nodes: Vec<crate::cluster::NodeMemory>,
     used: u64,
+    settled: bool,
 }
 
-/// Poll `cluster.nodes()` until worker free memory covers `phase`, or
-/// `memory_in_use` stops decreasing for three samples, or 60 s pass.
+fn worker_report_fingerprint(nodes: &[crate::cluster::NodeMemory]) -> String {
+    let mut parts = Vec::new();
+    for node in nodes.iter().filter(|n| n.kind == "worker") {
+        parts.push(format!(
+            "{}:reclaim={:?}:disk={:?}:pool={:?}:health={:?}",
+            node.name, node.memory_reclaimable, node.disk_used, node.pool_free, node.health
+        ));
+    }
+    parts.join(",")
+}
+
+/// Poll `cluster.nodes()` until worker `memory_in_use` stays unchanged for the
+/// configured window (default 25 s, at least two ~10 s report intervals), or
+/// the timeout (default 120 s) expires.
 ///
-/// The forks capacity gate and the RAM-ratio baseline both use the last
-/// sample. Polling continues until `memory_in_use` has settled even when an
-/// early sample already shows enough free memory: a stale high baseline would
-/// shrink the later peak-minus-baseline delta.
+/// The nodes API exposes no heartbeat timestamp or version. A change in other
+/// worker-reported fields is logged as a fresh report. Identical readings over
+/// a few seconds can still be one stale heartbeat, so the unchanged window is
+/// required. If the cap expires first, the last sample is returned with
+/// `settled = false`: the capacity gate may still run, and the RAM gate is
+/// INVALID.
 async fn wait_for_settled_worker_memory(
     cluster: &dyn ClusterApi,
     config: &RunConfig,
@@ -1243,10 +1281,13 @@ async fn wait_for_settled_worker_memory(
 ) -> Result<SettledCapacity> {
     let needed = crate::config::phase_free_needed(config, phase);
     let started = Instant::now();
-    let timeout = Duration::from_secs(crate::config::CAPACITY_SETTLE_TIMEOUT_SECS);
+    let timeout = Duration::from_secs(config.settle_timeout_secs);
+    let window = Duration::from_secs(config.settle_window_secs);
     let interval = Duration::from_secs(crate::config::CAPACITY_SETTLE_INTERVAL_SECS);
     let mut previous_used = None;
-    let mut stable = 0_u32;
+    let mut unchanged_since: Option<Instant> = None;
+    let mut previous_fingerprint: Option<String> = None;
+    let mut last_change_decreased = false;
     let mut sample_n = 0_u32;
     loop {
         deadline.check("capacity settle")?;
@@ -1254,37 +1295,65 @@ async fn wait_for_settled_worker_memory(
         sample_n = sample_n.saturating_add(1);
         let used_sample = worker_in_use_sample(&nodes);
         let free = crate::config::worker_free_bytes(&nodes)?;
+        let fingerprint = worker_report_fingerprint(&nodes);
+        let report_changed = previous_fingerprint
+            .as_ref()
+            .is_some_and(|prev| prev != &fingerprint);
         match used_sample {
             Some(used) => println!(
-                "capacity settle ({phase}) sample {sample_n}: memory_in_use {used} bytes; free {free} bytes; need {needed} bytes"
+                "capacity settle ({phase}) sample {sample_n}: memory_in_use {used} bytes; free {free} bytes; need {needed} bytes; worker report changed={report_changed}"
             ),
             None => println!(
-                "capacity settle ({phase}) sample {sample_n}: memory_in_use unavailable; free {free} bytes; need {needed} bytes"
+                "capacity settle ({phase}) sample {sample_n}: memory_in_use unavailable; free {free} bytes; need {needed} bytes; worker report changed={report_changed}"
             ),
         }
         if let Some(used) = used_sample {
-            stable = crate::config::next_memory_stable_count(previous_used, used, stable);
+            if previous_used != Some(used) {
+                last_change_decreased = previous_used.is_some_and(|prev| used < prev);
+                unchanged_since = Some(Instant::now());
+            }
             previous_used = Some(used);
+        } else {
+            unchanged_since = None;
+            last_change_decreased = true;
         }
-        let settled = crate::config::memory_in_use_settled(stable);
+        previous_fingerprint = Some(fingerprint);
+        let unchanged_for = unchanged_since.map(|at| at.elapsed()).unwrap_or_default();
+        let settled = used_sample.is_some()
+            && crate::config::memory_unchanged_long_enough(
+                unchanged_for.as_secs(),
+                config.settle_window_secs,
+            );
         let timed_out = started.elapsed() >= timeout;
         if free >= needed {
             println!(
-                "capacity settle ({phase}) sample {sample_n}: free memory already covers this phase; still waiting for memory_in_use to settle before the RAM-ratio baseline"
+                "capacity settle ({phase}) sample {sample_n}: free memory already covers this phase; still waiting for a {}s unchanged window before the RAM-ratio baseline",
+                window.as_secs()
             );
         }
         if settled {
-            println!("capacity settle ({phase}): memory_in_use settled after {sample_n} samples");
+            println!(
+                "capacity settle ({phase}): memory_in_use unchanged for {}s after {sample_n} samples",
+                unchanged_for.as_secs()
+            );
             let used = used_sample.unwrap_or_else(|| sum_worker_in_use(&nodes));
-            return Ok(SettledCapacity { nodes, used });
+            return Ok(SettledCapacity {
+                nodes,
+                used,
+                settled: true,
+            });
         }
         if timed_out {
             println!(
-                "capacity settle ({phase}): timed out after {}s; using last sample",
+                "capacity settle ({phase}): timed out after {}s; settled=false; still_decreasing={last_change_decreased}; using last sample; RAM gate will be INVALID",
                 timeout.as_secs()
             );
             let used = used_sample.unwrap_or_else(|| sum_worker_in_use(&nodes));
-            return Ok(SettledCapacity { nodes, used });
+            return Ok(SettledCapacity {
+                nodes,
+                used,
+                settled: false,
+            });
         }
         tokio::time::sleep(interval).await;
     }

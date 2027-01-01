@@ -45,24 +45,27 @@ pub const MAX_WORKLOAD_ERROR_RATE: f64 = 0.01;
 /// After loader and cold machines are removed, worker `memory_in_use` can stay
 /// high until the cluster accounts for the freed guests. Poll this often.
 pub const CAPACITY_SETTLE_INTERVAL_SECS: u64 = 2;
-/// Upper bound on that settle poll.
-pub const CAPACITY_SETTLE_TIMEOUT_SECS: u64 = 60;
-/// `memory_in_use` is treated as settled after this many samples in a row that
-/// do not decrease.
-pub const CAPACITY_SETTLE_STABLE_SAMPLES: u32 = 3;
+/// Upper bound on that settle poll. Workers report memory about every 10 s.
+pub const CAPACITY_SETTLE_TIMEOUT_SECS: u64 = 120;
+/// `memory_in_use` must stay unchanged for at least this long. 25 s spans at
+/// least two ~10 s worker report intervals, so four identical 2 s polls cannot
+/// pass on one stale heartbeat.
+pub const DEFAULT_SETTLE_WINDOW_SECS: u64 = 25;
+pub const MIN_SETTLE_WINDOW_SECS: u64 = 25;
+pub const MAX_SETTLE_WINDOW_SECS: u64 = 120;
 
-/// Count consecutive samples where worker `memory_in_use` did not decrease.
-pub fn next_memory_stable_count(previous_used: Option<u64>, used: u64, stable: u32) -> u32 {
-    match previous_used {
-        Some(prev) if used < prev => 0,
-        Some(_) => stable.saturating_add(1),
-        None => 0,
-    }
+/// True when `memory_in_use` has been unchanged for the required window.
+pub fn memory_unchanged_long_enough(unchanged_for_secs: u64, window_secs: u64) -> bool {
+    unchanged_for_secs >= window_secs
 }
 
-/// True after [`CAPACITY_SETTLE_STABLE_SAMPLES`] non-decreasing samples.
-pub fn memory_in_use_settled(stable: u32) -> bool {
-    stable >= CAPACITY_SETTLE_STABLE_SAMPLES
+/// Pick the more conservative (higher) RAM ratio and name which definition won.
+pub fn conservative_ram_ratio(settled_ratio: f64, prerun_ratio: f64) -> (f64, &'static str) {
+    if settled_ratio >= prerun_ratio {
+        (settled_ratio, "settled post-removal baseline")
+    } else {
+        (prerun_ratio, "pre-run baseline")
+    }
 }
 
 /// Expected serve RSS for a dataset, using the audited 0.85x ratio.
@@ -171,6 +174,12 @@ pub struct RunFlags {
     /// Concurrent query load duration in seconds. Default 60.
     #[arg(long, default_value_t = DEFAULT_LOAD_SECS)]
     pub load_secs: u64,
+    /// Seconds worker memory_in_use must stay unchanged after loader/cold removal.
+    #[arg(long, default_value_t = DEFAULT_SETTLE_WINDOW_SECS)]
+    pub settle_window_secs: u64,
+    /// Upper bound on the post-removal memory settle poll, in seconds.
+    #[arg(long, default_value_t = CAPACITY_SETTLE_TIMEOUT_SECS)]
+    pub settle_timeout_secs: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -191,6 +200,8 @@ pub struct RunConfig {
     pub speedup_min: f64,
     pub startup_limit_ms: u64,
     pub load_secs: u64,
+    pub settle_window_secs: u64,
+    pub settle_timeout_secs: u64,
 }
 
 impl RunConfig {
@@ -235,6 +246,22 @@ impl RunConfig {
         if flags.load_secs == 0 || flags.load_secs > MAX_LOAD_SECS {
             bail!("--load-secs must be between 1 and {MAX_LOAD_SECS}");
         }
+        if flags.settle_window_secs < MIN_SETTLE_WINDOW_SECS
+            || flags.settle_window_secs > MAX_SETTLE_WINDOW_SECS
+        {
+            bail!(
+                "--settle-window-secs must be between {MIN_SETTLE_WINDOW_SECS} and {MAX_SETTLE_WINDOW_SECS}, got {}",
+                flags.settle_window_secs
+            );
+        }
+        if flags.settle_timeout_secs < flags.settle_window_secs
+            || flags.settle_timeout_secs > CAPACITY_SETTLE_TIMEOUT_SECS
+        {
+            bail!(
+                "--settle-timeout-secs must be between --settle-window-secs and {CAPACITY_SETTLE_TIMEOUT_SECS}, got {}",
+                flags.settle_timeout_secs
+            );
+        }
         let guest_bin = resolve_guest_bin(flags.guest_bin)?;
         let run_id = match flags.run_id {
             Some(id) => validate_run_id(&id)?,
@@ -257,6 +284,8 @@ impl RunConfig {
             speedup_min: flags.speedup_min,
             startup_limit_ms: flags.startup_limit_ms,
             load_secs: flags.load_secs,
+            settle_window_secs: flags.settle_window_secs,
+            settle_timeout_secs: flags.settle_timeout_secs,
         })
     }
 
@@ -454,6 +483,8 @@ mod tests {
             speedup_min: 5.0,
             startup_limit_ms: 1000,
             load_secs: DEFAULT_LOAD_SECS,
+            settle_window_secs: DEFAULT_SETTLE_WINDOW_SECS,
+            settle_timeout_secs: CAPACITY_SETTLE_TIMEOUT_SECS,
         }
     }
 
@@ -521,29 +552,36 @@ mod tests {
             memory_in_use: Some(2),
             memory_given: Some(2),
             memory_total: Some(10),
+            memory_reclaimable: None,
+            disk_used: None,
+            pool_free: None,
+            health: None,
         }];
         assert_eq!(worker_free_bytes(&nodes).unwrap(), 8);
     }
 
     #[test]
-    fn memory_settle_resets_while_in_use_falls_then_needs_three_flat_samples() {
-        let mut stable = 0;
-        let mut prev = None;
-        // Stale high accounting after stop/remove, then the real drop.
-        for used in [8_u64, 6, 3, 2, 2, 2, 2] {
-            stable = next_memory_stable_count(prev, used, stable);
-            prev = Some(used);
-        }
-        assert!(memory_in_use_settled(stable));
-        assert_eq!(stable, 3);
+    fn four_identical_readings_over_six_seconds_are_not_settled() {
+        assert!(!memory_unchanged_long_enough(6, DEFAULT_SETTLE_WINDOW_SECS));
+        assert!(memory_unchanged_long_enough(25, DEFAULT_SETTLE_WINDOW_SECS));
+    }
 
-        let mut stable = 0;
-        let mut prev = None;
-        for used in [8_u64, 7, 6] {
-            stable = next_memory_stable_count(prev, used, stable);
-            prev = Some(used);
-            assert!(!memory_in_use_settled(stable));
-        }
+    #[test]
+    fn rejects_settle_window_shorter_than_two_heartbeats() {
+        let mut f = flags();
+        f.settle_window_secs = 6;
+        let err = RunConfig::from_flags(f, false).unwrap_err().to_string();
+        assert!(err.contains("--settle-window-secs"));
+    }
+
+    #[test]
+    fn conservative_ratio_picks_the_higher_definition() {
+        let (ratio, which) = conservative_ram_ratio(1.2, 1.8);
+        assert_eq!(ratio, 1.8);
+        assert_eq!(which, "pre-run baseline");
+        let (ratio, which) = conservative_ram_ratio(2.1, 1.8);
+        assert_eq!(ratio, 2.1);
+        assert_eq!(which, "settled post-removal baseline");
     }
 
     #[test]

@@ -70,6 +70,8 @@ mod tests {
                 speedup_min: 5.0,
                 startup_limit_ms: 1000,
                 load_secs: 60,
+                settle_window_secs: crate::config::DEFAULT_SETTLE_WINDOW_SECS,
+                settle_timeout_secs: crate::config::CAPACITY_SETTLE_TIMEOUT_SECS,
             },
             true,
         )

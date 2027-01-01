@@ -145,7 +145,19 @@ fn forks_capacity_waits_for_settled_worker_memory() {
     );
     assert!(
         src.contains("worker_delta(fork_baseline_used, peak_used)"),
-        "RAM ratio must use the settled fork-phase baseline"
+        "RAM ratio must compute the settled fork-phase baseline"
+    );
+    assert!(
+        src.contains("worker_delta(before_used, peak_used)"),
+        "RAM ratio must also compute the pre-run baseline"
+    );
+    assert!(
+        src.contains("ram_ratio_check_both"),
+        "RAM gate must consider both ratio definitions"
+    );
+    assert!(
+        src.contains("baseline_settled"),
+        "an unsettled baseline must be visible to the RAM gate"
     );
 }
 

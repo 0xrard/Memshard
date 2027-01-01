@@ -37,8 +37,8 @@ Steps
   4. Copy the guest binary in, generate the dataset, build a Tantivy RAM index, load it into process RAM, serve queries.
   5. Measure cold load on a fresh machine with a similarly grown boot disk, then delete that machine before forks.
   6. Capture a point of the loaded loader, wait until ready, delete the loader.
-  7. Poll worker memory until memory_in_use settles, then refuse if free memory is below the forks phase. Take the RAM-ratio baseline from that settled sample. Start {forks} forks, each on its own network, Egress::Nothing. Wait until the serve port is up with /health (no index query), then capture smaps_rollup before the first query.
-  8. Fire the query workload from every tenant at once for {load} s; sample worker memory_in_use; gate RAM ratio on the peak minus the settled fork-phase baseline.
+  7. Poll worker memory until memory_in_use stays unchanged for {settle_window} s (cap {settle_timeout} s), then refuse if free memory is below the forks phase. If the cap expires before that window, the RAM gate is INVALID. Start {forks} forks, each on its own network, Egress::Nothing. Wait until the serve port is up with /health (no index query), then capture smaps_rollup before the first query.
+  8. Fire the query workload from every tenant at once for {load} s; sample worker memory_in_use; report both RAM ratios (settled post-removal baseline and pre-run baseline) and gate on the higher one.
   9. Capture smaps_rollup again; gate dirty pages on the post-query minus post-start delta.
  10. Probe isolation: same-network peers, per-tenant peers, other machines, cluster nodes,
      host services, metadata, internet. Apply per-network isolation (virtax's setting).
@@ -63,6 +63,8 @@ This plan creates nothing.
         speed = config.speedup_min,
         startup = config.startup_limit_ms,
         load = config.load_secs,
+        settle_window = config.settle_window_secs,
+        settle_timeout = config.settle_timeout_secs,
         peak = config::expected_peak_bytes(config),
         index_rss = config::expected_index_rss_bytes(config.dataset_bytes),
         headroom = config::INDEX_MEMORY_HEADROOM_GIB,
@@ -96,6 +98,8 @@ mod tests {
                 speedup_min: 5.0,
                 startup_limit_ms: 1000,
                 load_secs: 60,
+                settle_window_secs: crate::config::DEFAULT_SETTLE_WINDOW_SECS,
+                settle_timeout_secs: crate::config::CAPACITY_SETTLE_TIMEOUT_SECS,
             },
             true,
         )

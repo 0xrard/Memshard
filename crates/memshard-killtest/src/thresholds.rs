@@ -205,6 +205,55 @@ pub fn ram_ratio_check(
     }
 }
 
+/// Gate on the more conservative of the settled post-removal ratio and the
+/// pre-run ratio. An unsettled baseline cannot PASS.
+pub fn ram_ratio_check_both(
+    settled_delta: u64,
+    prerun_delta: u64,
+    one_loaded_vm_bytes: u64,
+    limit: f64,
+    valid_samples: usize,
+    failed_samples: usize,
+    baseline_settled: bool,
+) -> Check {
+    if !baseline_settled {
+        return Check {
+            name: "host RAM with active forks".into(),
+            pass: false,
+            detail: format!(
+                "INVALID: worker memory_in_use did not stay unchanged for the settle window after loader and cold removal; settled delta={settled_delta} B pre-run delta={prerun_delta} B; valid samples={valid_samples} failed samples={failed_samples}"
+            ),
+        };
+    }
+    if one_loaded_vm_bytes == 0 {
+        return Check {
+            name: "host RAM with active forks".into(),
+            pass: false,
+            detail: "INVALID: one-loaded-VM RAM is zero".into(),
+        };
+    }
+    let settled_ratio = settled_delta as f64 / one_loaded_vm_bytes as f64;
+    let prerun_ratio = prerun_delta as f64 / one_loaded_vm_bytes as f64;
+    let (ratio, gated_on) = crate::config::conservative_ram_ratio(settled_ratio, prerun_ratio);
+    let gated_delta = if gated_on == "settled post-removal baseline" {
+        settled_delta
+    } else {
+        prerun_delta
+    };
+    let mut check = ram_ratio_check(
+        gated_delta,
+        one_loaded_vm_bytes,
+        limit,
+        valid_samples,
+        failed_samples,
+    );
+    check.detail = format!(
+        "gated on {gated_on} at {ratio:.3}x; settled post-removal {settled_delta} B = {settled_ratio:.3}x; pre-run {prerun_delta} B = {prerun_ratio:.3}x; {}",
+        check.detail
+    );
+    check
+}
+
 pub fn speed_check(cold_ms: u64, fork_first_query_ms: u64, speedup_min: f64) -> Check {
     if fork_first_query_ms == 0 {
         return Check {
@@ -327,6 +376,22 @@ mod tests {
         let check = ram_ratio_check(7_000, 4_000, 2.0, 3, 8);
         assert!(!check.pass);
         assert!(check.detail.contains("INVALID"));
+    }
+
+    #[test]
+    fn ram_ratio_gates_on_the_higher_definition() {
+        let check = ram_ratio_check_both(4_000, 9_000, 4_000, 2.0, 12, 0, true);
+        assert!(!check.pass);
+        assert!(check.detail.contains("pre-run baseline"));
+        assert!(check.detail.contains("2.250x"));
+    }
+
+    #[test]
+    fn ram_ratio_invalid_when_baseline_did_not_settle() {
+        let check = ram_ratio_check_both(4_000, 4_000, 4_000, 2.0, 12, 0, false);
+        assert!(!check.pass);
+        assert!(check.detail.contains("INVALID"));
+        assert!(check.detail.contains("settle window"));
     }
 
     #[test]

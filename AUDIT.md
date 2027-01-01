@@ -34,7 +34,7 @@ The virtax SDK itself opens a gRPC connection to the configured API. That is the
 
 The capacity check counts only the current sequential phase. Cold load is deleted before forks start. The printed expected peak is the largest phase (6 forks of 4 GiB plus 3 GiB isolation extras = 27 GiB) plus a 2 GiB host reserve.
 
-After loader and cold removal, `run.rs` (`wait_for_settled_worker_memory`) polls `cluster.nodes()` every 2 s for up to 60 s and logs every sample. It waits until worker `memory_in_use` stops decreasing for 3 samples, then applies the forks capacity gate. The RAM-ratio baseline is that settled sample, so a stale high `memory_in_use` cannot shrink the peak delta.
+After loader and cold removal, `run.rs` (`wait_for_settled_worker_memory`) polls `cluster.nodes()` every 2 s for up to 120 s and logs every sample. Worker `memory_in_use` must stay unchanged for 25 s (configurable, minimum 25 s) so one stale ~10 s heartbeat cannot look settled. The nodes API exposes no heartbeat timestamp or version; changes in other worker-reported fields are logged. If the cap expires first, the forks capacity gate still runs on the last sample, and the RAM gate is INVALID.
 
 ## 3. Run id on every created resource; deletes are guarded
 
@@ -96,10 +96,11 @@ Production dry-run does not construct `LiveCluster`. `execute` still builds a `D
 | Failed isolation probe is `Unknown`; any `Unknown` fails the isolation check | `run.rs` (`probe`, `parse_probe`), `thresholds.rs` (`Reachability::Unknown`, `isolation_check`); test `isolation_fails_if_any_probe_is_unknown` |
 | Host-service probe target keeps an existing port and otherwise uses port 80 | `run.rs` (`host_service_target`); tests `host_service_target_keeps_an_existing_port`, `host_service_target_adds_port_80_when_missing` |
 | OCI create runs `/bin/sleep infinity` with non-empty args. virtax `command()` replaces the image entrypoint and `args()` replaces the image CMD. proto3 omits empty repeated `args`, so `args([])` left Debian `CMD ["bash"]` in place and `sleep infinity bash` stopped the VM. Temurin worked because that image has `Cmd: null`. | `live.rs` (`create_machine`); source test `live_deletes_are_guarded_by_assert_owned` |
-| After loader and cold removal, forks capacity and the RAM-ratio baseline wait until worker `memory_in_use` settles | `run.rs` (`wait_for_settled_worker_memory`); `config.rs` (`next_memory_stable_count`); test `memory_settle_resets_while_in_use_falls_then_needs_three_flat_samples` |
+| After loader and cold removal, forks capacity waits until worker `memory_in_use` stays unchanged for 25 s; a timeout leaves the RAM gate INVALID | `run.rs` (`wait_for_settled_worker_memory`); `config.rs` (`memory_unchanged_long_enough`); test `four_identical_readings_over_six_seconds_are_not_settled` |
+| RAM gate reports settled post-removal and pre-run ratios and gates on the higher one | `run.rs`, `thresholds.rs` (`ram_ratio_check_both`); test `ram_ratio_gates_on_the_higher_definition` |
 | Loader and cold boot disks are grown only after an ownership check, so a 2–3 GiB dataset fits | `live.rs` (`grow_disk`), `run.rs`, `config.rs` (`boot_disk_bytes`) |
 | Dirty-page gate uses the post-query minus post-start `Private_Dirty` delta | `run.rs`, `thresholds.rs` (`dirty_check`); test `dirty_delta_ignores_pre_fork_heap` |
 | Fork dirty baseline is taken after `/health` and before any query | `run.rs` (`wait_ready`), guest `serve.rs` (`check_health`) |
 | Workload counts HTTP errors; RAM and dirty gates are INVALID if error rate > 1% or a tenant has zero successes | `serve.rs` (`run_workload_for`), `thresholds.rs` (`workload_check`) |
-| RAM gate is INVALID with fewer than 10 valid samples or a host-memory delta `<= 0` | `run.rs` (`concurrent_load`), `thresholds.rs` (`ram_ratio_check`) |
+| RAM gate is INVALID with fewer than 10 valid samples, a host-memory delta `<= 0`, or an unsettled post-removal baseline | `run.rs` (`concurrent_load`), `thresholds.rs` (`ram_ratio_check_both`) |
 | Dataset/index must fit in `--memory-gib`: ~0.85x dataset RSS + 1 GiB headroom | `config.rs` (`required_guest_memory_bytes`); test `rejects_dataset_that_cannot_fit_in_vm_memory` |

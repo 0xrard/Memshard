@@ -141,6 +141,10 @@ impl ClusterApi for LiveCluster {
                 memory_in_use: None,
                 memory_given: None,
                 memory_total: control.memory_total.map(|b| b.get()),
+                memory_reclaimable: None,
+                disk_used: None,
+                pool_free: None,
+                health: None,
             });
         }
         for member in nodes.members {
@@ -152,6 +156,10 @@ impl ClusterApi for LiveCluster {
                     memory_in_use: worker.memory_in_use.map(|b| b.get()),
                     memory_given: worker.memory_given.map(|b| b.get()),
                     memory_total: worker.memory_total.map(|b| b.get()),
+                    memory_reclaimable: worker.memory_reclaimable.map(|b| b.get()),
+                    disk_used: worker.disk_used.map(|b| b.get()),
+                    pool_free: worker.pool_free.map(|b| b.get()),
+                    health: Some(worker.health.to_string()),
                 }),
                 Member::Ingress(ingress) => out.push(NodeMemory {
                     name: ingress.name.to_string(),
@@ -160,6 +168,10 @@ impl ClusterApi for LiveCluster {
                     memory_in_use: None,
                     memory_given: None,
                     memory_total: ingress.memory_total.map(|b| b.get()),
+                    memory_reclaimable: None,
+                    disk_used: None,
+                    pool_free: None,
+                    health: Some(ingress.health.to_string()),
                 }),
                 _ => {}
             }

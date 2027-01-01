@@ -35,6 +35,20 @@ pub struct MemoryReport {
     pub one_loaded_vm_bytes: u64,
     pub host_ram_with_forks_bytes: u64,
     pub ram_ratio: f64,
+    #[serde(default)]
+    pub ram_ratio_settled: f64,
+    #[serde(default)]
+    pub ram_ratio_prerun: f64,
+    #[serde(default)]
+    pub ram_ratio_gated_on: String,
+    #[serde(default)]
+    pub host_ram_settled_bytes: u64,
+    #[serde(default)]
+    pub host_ram_prerun_bytes: u64,
+    #[serde(default)]
+    pub fork_baseline_settled_bytes: u64,
+    #[serde(default)]
+    pub ram_baseline_settled: bool,
     pub loaded_rss_kb: u64,
     pub dirty: Vec<DirtySample>,
     pub worker_memory_in_use_before: u64,
@@ -100,10 +114,23 @@ impl KillTestReport {
             self.memory.loaded_index_rss_kb
         ));
         out.push_str(&format!(
-            "RAM ratio: {:.3}x  (peak {} / {} bytes)\n",
+            "RAM ratio: {:.3}x gated on {}  (peak delta {} / {} bytes)\n",
             self.memory.ram_ratio,
+            if self.memory.ram_ratio_gated_on.is_empty() {
+                "unspecified"
+            } else {
+                &self.memory.ram_ratio_gated_on
+            },
             self.memory.host_ram_with_forks_bytes,
             self.memory.one_loaded_vm_bytes
+        ));
+        out.push_str(&format!(
+            "  settled post-removal: {:.3}x ({} bytes); pre-run: {:.3}x ({} bytes); baseline settled={}\n",
+            self.memory.ram_ratio_settled,
+            self.memory.host_ram_settled_bytes,
+            self.memory.ram_ratio_prerun,
+            self.memory.host_ram_prerun_bytes,
+            self.memory.ram_baseline_settled
         ));
         out.push_str("\nDirty pages (delta gates PASS/FAIL; absolute is pre-fork heap info)\n");
         for sample in &self.memory.dirty {
@@ -186,11 +213,21 @@ impl KillTestReport {
         }
         out.push_str("\n## Memory\n\n");
         out.push_str(&format!(
-            "- Loaded index RSS: {} KiB\n- One loaded VM: {} bytes\n- Peak host RAM during concurrent load: {} bytes\n- Ratio: {:.3}x\n",
+            "- Loaded index RSS: {} KiB\n- One loaded VM: {} bytes\n- Peak host RAM during concurrent load: {} bytes\n- Ratio: {:.3}x gated on {}\n- Settled post-removal ratio: {:.3}x ({} bytes)\n- Pre-run ratio: {:.3}x ({} bytes)\n- Baseline settled: {}\n",
             self.memory.loaded_index_rss_kb,
             self.memory.one_loaded_vm_bytes,
             self.memory.host_ram_with_forks_bytes,
-            self.memory.ram_ratio
+            self.memory.ram_ratio,
+            if self.memory.ram_ratio_gated_on.is_empty() {
+                "unspecified"
+            } else {
+                &self.memory.ram_ratio_gated_on
+            },
+            self.memory.ram_ratio_settled,
+            self.memory.host_ram_settled_bytes,
+            self.memory.ram_ratio_prerun,
+            self.memory.host_ram_prerun_bytes,
+            self.memory.ram_baseline_settled
         ));
         out.push_str("\n### Dirty pages\n\n");
         out.push_str("Delta is post-query minus post-start. Absolute Private_Dirty includes heap dirtied before the point and is info only.\n\n");
@@ -266,6 +303,13 @@ mod tests {
                 one_loaded_vm_bytes: 100,
                 host_ram_with_forks_bytes: 240,
                 ram_ratio: 2.4,
+                ram_ratio_settled: 2.4,
+                ram_ratio_prerun: 2.1,
+                ram_ratio_gated_on: "settled post-removal baseline".into(),
+                host_ram_settled_bytes: 240,
+                host_ram_prerun_bytes: 210,
+                fork_baseline_settled_bytes: 10,
+                ram_baseline_settled: true,
                 loaded_rss_kb: 50,
                 dirty: vec![],
                 worker_memory_in_use_before: 1,

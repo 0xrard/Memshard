@@ -31,7 +31,8 @@ DuckDB in-memory analytics is a strong product fit, but even read-only SQL can a
 - `--forks 6`
 - `--load-secs 60`
 - Sequential phases: cold VM deleted before forks; loader deleted after the point; isolation extras after the RAM measurement.
-- After loader and cold removal, the harness polls worker `memory_in_use` every 2 s for up to 60 s until the reading settles, then applies the forks capacity gate. The RAM-ratio baseline is that settled sample.
+- After loader and cold removal, the harness polls worker `memory_in_use` every 2 s for up to 120 s until the value stays unchanged for 25 s (`--settle-window-secs`), then applies the forks capacity gate. Four identical readings over ~6 s are not enough: workers report memory about every 10 s. If the cap expires first, forks may start only when free memory is sufficient, and the RAM gate is INVALID.
+- The report prints both RAM ratios: peak minus the settled post-removal baseline, and peak minus the pre-run baseline. The gate uses the higher (more conservative) ratio and labels which definition gated.
 - Loader and cold boot disks are grown so the dataset and index fit. virtax image disks otherwise stay near the image size.
 - Expected peak: 27 GiB allocated (6×4 + 3) plus 2 GiB host reserve = **29 GiB**.
 
@@ -99,7 +100,7 @@ export VIRTAX_API_KEY=...   # never echo this
   --guest-bin ./target/release/memshard-guest
 ```
 
-Useful flags: `--try-eight`, `--forks 8`, `--deadline-secs 10800`, `--results-dir results`, `--run-id <id>`, `--dirty-fraction-limit 0.15`, `--ram-ratio-limit 2.0`.
+Useful flags: `--try-eight`, `--forks 8`, `--deadline-secs 10800`, `--results-dir results`, `--run-id <id>`, `--dirty-fraction-limit 0.15`, `--ram-ratio-limit 2.0`, `--settle-window-secs 25`, `--settle-timeout-secs 120`.
 
 Cleanup a leftover run (lists first, then deletes only that run id):
 
@@ -153,7 +154,7 @@ Hibernate is not required for this kill-test. The Point is captured from a runni
 
 ## What this environment could not verify
 
-This v5 harness was built and unit-tested **without a live cluster run of this commit**. The following stay unverified until you run it:
+This v6 harness was built and unit-tested **without a live cluster run of this commit**. The following stay unverified until you run it:
 
 - Real Point capture, copy-on-write RAM sharing, and fork startup times at a 2.5 GiB dataset
 - Peak worker `memory_in_use` during a 60 s concurrent load

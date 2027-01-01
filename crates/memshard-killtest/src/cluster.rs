@@ -20,6 +20,16 @@ pub struct NodeMemory {
     pub memory_in_use: Option<u64>,
     pub memory_given: Option<u64>,
     pub memory_total: Option<u64>,
+    /// Fields a worker refreshes when it reports. The nodes API exposes no
+    /// heartbeat timestamp or version; a change here is the closest signal.
+    #[serde(default)]
+    pub memory_reclaimable: Option<u64>,
+    #[serde(default)]
+    pub disk_used: Option<u64>,
+    #[serde(default)]
+    pub pool_free: Option<u64>,
+    #[serde(default)]
+    pub health: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
