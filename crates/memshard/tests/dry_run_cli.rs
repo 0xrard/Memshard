@@ -57,6 +57,33 @@ fn dry_run_bench_and_down_create_nothing() {
         ],
         vec!["--dry-run", "--run-id", "testrun1", "down"],
         vec!["--dry-run", "--run-id", "testrun1", "tenant", "add", "acme"],
+        vec![
+            "--dry-run",
+            "--run-id",
+            "testrun1",
+            "tenant",
+            "ingest",
+            "acme",
+            "docs.jsonl",
+        ],
+        vec![
+            "--dry-run",
+            "--run-id",
+            "testrun1",
+            "bench",
+            "--tenants",
+            "6",
+            "--private-docs-mib",
+            "1",
+        ],
+        vec![
+            "--dry-run",
+            "--run-id",
+            "testrun1",
+            "refresh",
+            "--under-load",
+        ],
+        vec!["--dry-run", "--run-id", "testrun1", "serve", "--no-auth"],
     ] {
         let output = Command::new(bin)
             .args(&args)

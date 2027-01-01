@@ -11,8 +11,11 @@ use memshard_killtest::live::LiveCluster;
 
 use crate::cli::{Cli, Command, IndexCommand, TenantCommand};
 use crate::guest;
+use crate::hold;
 use crate::measure;
+use crate::overlay;
 use crate::state::{validate_tenant_name, GenerationState, TenantRecord};
+use crate::token;
 
 pub async fn dispatch(cli: Cli) -> Result<()> {
     match &cli.command {
@@ -28,6 +31,9 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
         Command::Tenant {
             command: TenantCommand::Ls,
         } => tenant_ls(&cli).await,
+        Command::Tenant {
+            command: TenantCommand::Ingest { name, file },
+        } => tenant_ingest(&cli, name, file).await,
         Command::Query { tenant, q, n } => {
             let body = query_tenant(&cli, tenant, q, *n).await?;
             print!("{body}");
@@ -36,9 +42,11 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Command::Serve { listen, idle_secs } => {
-            crate::router::serve(&cli, listen, *idle_secs).await
-        }
+        Command::Serve {
+            listen,
+            idle_secs,
+            no_auth,
+        } => crate::router::serve(&cli, listen, *idle_secs, *no_auth).await,
         Command::Status => status(&cli).await,
         Command::Down { list_only } => down(&cli, *list_only).await,
         Command::Bench { .. } => crate::bench::run(&cli).await,
@@ -217,10 +225,15 @@ async fn tenant_add(cli: &Cli, name: &str) -> Result<()> {
         bail!("tenant {name} already exists");
     }
     let cluster = connect_live().await?;
-    let record = start_tenant(cluster.as_ref(), &state, &name, &name, cli.warm_health_secs).await?;
+    let mut record =
+        start_tenant(cluster.as_ref(), &state, &name, &name, cli.warm_health_secs).await?;
+    let plaintext = token::mint()?;
+    record.token_hash = token::hash_token(&plaintext);
     state.tenants.insert(name.clone(), record);
     state.save(&cli.state_dir)?;
     println!("tenant {name} ready");
+    println!("token: {plaintext}");
+    println!("store this token now; only a hash is kept in state");
     Ok(())
 }
 
@@ -288,6 +301,8 @@ pub async fn start_tenant(
         ready: true,
         hibernated: false,
         last_query_unix: now_unix(),
+        token_hash: String::new(),
+        private_docs: 0,
     })
 }
 
@@ -395,9 +410,18 @@ async fn tenant_ls(cli: &Cli) -> Result<()> {
         println!("no tenants");
         return Ok(());
     }
+    let cluster = connect_live().await?;
     for tenant in state.tenants.values() {
+        let private_docs = overlay::private_count(
+            cluster.as_ref(),
+            &tenant.machine_id,
+            &state.run_id,
+            cli.warm_health_secs,
+        )
+        .await
+        .unwrap_or(tenant.private_docs);
         println!(
-            "{}  machine={}  generation={}  ready={}",
+            "{}  machine={}  generation={}  ready={}  private_docs={private_docs}",
             tenant.name, tenant.machine_id, tenant.generation, tenant.ready
         );
     }
@@ -453,8 +477,16 @@ async fn status(cli: &Cli) -> Result<()> {
             .await
             .map(|m| m.phase)
             .unwrap_or_else(|_| "missing".into());
+        let private_docs = overlay::private_count(
+            cluster.as_ref(),
+            &tenant.machine_id,
+            &state.run_id,
+            cli.warm_health_secs,
+        )
+        .await
+        .unwrap_or(tenant.private_docs);
         println!(
-            "  {}  {}  {phase}  hibernated={}",
+            "  {}  {}  {phase}  hibernated={}  private_docs={private_docs}",
             tenant.name, tenant.machine_id, tenant.hibernated
         );
     }
@@ -485,6 +517,51 @@ async fn down(cli: &Cli, list_only: bool) -> Result<()> {
             bail!("cleanup left resources for run id {run_id}");
         }
     }
+    Ok(())
+}
+
+async fn tenant_ingest(cli: &Cli, name: &str, file: &std::path::Path) -> Result<()> {
+    let name = validate_tenant_name(name)?;
+    let jsonl = std::fs::read(file).with_context(|| format!("read {}", file.display()))?;
+    if hold::is_held(&cli.state_dir, &name) {
+        let id = hold::enqueue(&cli.state_dir, &name, &String::from_utf8_lossy(&jsonl))?;
+        let done = hold::wait_done(
+            &cli.state_dir,
+            &name,
+            &id,
+            std::time::Duration::from_secs(hold::HOLD_SECS),
+        )
+        .await?;
+        if let Some(err) = done.error {
+            bail!("held ingest failed: {err}");
+        }
+        println!("tenant {name} ingest held then applied");
+        return Ok(());
+    }
+    let mut state = GenerationState::load(&cli.state_dir)?;
+    let cluster = connect_live().await?;
+    ensure_awake(cluster.as_ref(), &mut state, &name).await?;
+    let record = state
+        .tenants
+        .get(&name)
+        .cloned()
+        .with_context(|| format!("unknown tenant {name}"))?;
+    let export = overlay::ingest_bytes(
+        cluster.as_ref(),
+        &record.machine_id,
+        &jsonl,
+        &state.run_id,
+        cli.warm_health_secs,
+    )
+    .await?;
+    if let Some(live) = state.tenants.get_mut(&name) {
+        live.private_docs = export.count;
+    }
+    state.save(&cli.state_dir)?;
+    println!(
+        "tenant {name} private_docs={} checksum={}",
+        export.count, export.checksum
+    );
     Ok(())
 }
 

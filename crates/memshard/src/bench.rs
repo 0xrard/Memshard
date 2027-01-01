@@ -32,6 +32,7 @@ pub async fn run(cli: &Cli) -> Result<()> {
         memory_gib,
         load_secs,
         keep,
+        private_docs_mib,
     } = &cli.command
     else {
         unreachable!()
@@ -48,12 +49,15 @@ pub async fn run(cli: &Cli) -> Result<()> {
     let guard = CleanupGuard::new(run_id.clone(), cluster.clone());
     let result = run_inner(
         cluster.clone(),
-        cli,
-        &run_id,
-        *tenants,
-        *dataset_gib,
-        *memory_gib,
-        *load_secs,
+        BenchSpec {
+            cli,
+            run_id: &run_id,
+            tenants: *tenants,
+            dataset_gib: *dataset_gib,
+            memory_gib: *memory_gib,
+            load_secs: *load_secs,
+            private_docs_mib: *private_docs_mib,
+        },
     )
     .await;
     if *keep && result.is_ok() {
@@ -70,15 +74,24 @@ pub async fn run(cli: &Cli) -> Result<()> {
     }
 }
 
-async fn run_inner(
-    cluster: Arc<LiveCluster>,
-    cli: &Cli,
-    run_id: &str,
+struct BenchSpec<'a> {
+    cli: &'a Cli,
+    run_id: &'a str,
     tenants: u8,
     dataset_gib: f64,
     memory_gib: u64,
     load_secs: u64,
-) -> Result<()> {
+    private_docs_mib: u64,
+}
+
+async fn run_inner(cluster: Arc<LiveCluster>, spec: BenchSpec<'_>) -> Result<()> {
+    let cli = spec.cli;
+    let run_id = spec.run_id;
+    let tenants = spec.tenants;
+    let dataset_gib = spec.dataset_gib;
+    let memory_gib = spec.memory_gib;
+    let load_secs = spec.load_secs;
+    let private_docs_mib = spec.private_docs_mib;
     let before_nodes = cluster.nodes().await?;
     let before_used = measure::sum_used(&before_nodes);
     let guest_bin = resolve_guest_bin(cli.guest_bin.clone())?;
@@ -238,7 +251,166 @@ async fn run_inner(
     if !ram.pass || !dirty.pass || !isolation_ok || !workload.pass {
         bail!("bench gates failed");
     }
+    if private_docs_mib > 0 {
+        private_phase(cluster, cli, &mut state, private_docs_mib).await?;
+    }
     Ok(())
+}
+
+async fn private_phase(
+    cluster: Arc<LiveCluster>,
+    cli: &Cli,
+    state: &mut GenerationState,
+    private_docs_mib: u64,
+) -> Result<()> {
+    use crate::http;
+    use crate::overlay;
+    use crate::token;
+
+    let bytes = private_docs_mib.saturating_mul(1024 * 1024);
+    let before_host = measure::sum_used(&cluster.nodes().await?);
+    let mut tokens = std::collections::BTreeMap::new();
+    let started = Instant::now();
+    let mut ingested_bytes = 0_u64;
+    for tenant in state.tenants.values_mut() {
+        let secret = format!("privsecret{}", tenant.name);
+        let (jsonl, _) = overlay::synthetic_private_jsonl(&tenant.name, &secret, bytes);
+        ingested_bytes = ingested_bytes.saturating_add(jsonl.len() as u64);
+        let export = overlay::ingest_bytes(
+            cluster.as_ref(),
+            &tenant.machine_id,
+            jsonl.as_bytes(),
+            &state.run_id,
+            cli.warm_health_secs,
+        )
+        .await?;
+        tenant.private_docs = export.count;
+        let plaintext = token::mint()?;
+        tenant.token_hash = token::hash_token(&plaintext);
+        tokens.insert(tenant.name.clone(), (plaintext, secret));
+    }
+    state.save(&cli.state_dir)?;
+    let ingest_ms = started.elapsed().as_millis().max(1) as u64;
+    let ingest_bps = ingested_bytes.saturating_mul(1000) / ingest_ms;
+    let after_host = measure::sum_used(&cluster.nodes().await?);
+    let host_growth = after_host.saturating_sub(before_host);
+
+    let names: Vec<String> = state.tenants.keys().cloned().collect();
+    let a = names[0].clone();
+    let b = names[1].clone();
+    let secret_a = tokens.get(&a).unwrap().1.clone();
+    let b_hits = guest::query_once(
+        cluster.as_ref(),
+        &state.tenants.get(&b).unwrap().machine_id,
+        &secret_a,
+        10,
+        &state.run_id,
+        cli.warm_health_secs,
+    )
+    .await?;
+    let isolated = b_hits.contains("\"hits\":0");
+
+    let probe = state.tenants.get(&a).unwrap().clone();
+    let dirty_before =
+        guest::private_dirty_kb(cluster.as_ref(), &probe.machine_id, &state.run_id).await?;
+    let host_before_one = measure::sum_used(&cluster.nodes().await?);
+    let known = 256 * 1024;
+    let (extra, _) = overlay::synthetic_private_jsonl(&a, "privsecretprobe", known);
+    overlay::ingest_bytes(
+        cluster.as_ref(),
+        &probe.machine_id,
+        extra.as_bytes(),
+        &state.run_id,
+        cli.warm_health_secs,
+    )
+    .await?;
+    let dirty_after =
+        guest::private_dirty_kb(cluster.as_ref(), &probe.machine_id, &state.run_id).await?;
+    let host_after_one = measure::sum_used(&cluster.nodes().await?);
+    let guest_delta_kb = dirty_after.saturating_sub(dirty_before);
+    let host_rise = host_after_one.saturating_sub(host_before_one);
+
+    let listen = "127.0.0.1:18082";
+    let mut child = spawn_auth_router(cli, listen)?;
+    wait_router(listen).await?;
+    let token_a = tokens.get(&a).unwrap().0.clone();
+    let token_b = tokens.get(&b).unwrap().0.clone();
+    let (ok_a, _) = http::request(
+        listen,
+        "GET",
+        &format!("/t/{a}/query?q=alpha&n=3"),
+        Some(&token_a),
+        None,
+    )?;
+    let (cross, _) = http::request(
+        listen,
+        "GET",
+        &format!("/t/{a}/query?q=alpha&n=3"),
+        Some(&token_b),
+        None,
+    )?;
+    let (missing, _) = http::request(
+        listen,
+        "GET",
+        &format!("/t/{a}/query?q=alpha&n=3"),
+        None,
+        None,
+    )?;
+    let _ = child.kill();
+    let _ = child.wait();
+    let token_ok = ok_a == 200 && cross == 403 && missing == 401;
+
+    println!("MemShard private docs bench");
+    println!("  private_docs_mib:        {private_docs_mib}");
+    println!("  ingest bytes:            {ingested_bytes}");
+    println!("  ingest throughput:       {ingest_bps} bytes/s");
+    println!("  host memory_in_use rise: {host_growth} bytes");
+    println!("  private data size:       {ingested_bytes} bytes");
+    println!(
+        "  isolation secret:        {}",
+        if isolated { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "  token isolation:         {}",
+        if token_ok { "PASS" } else { "FAIL" }
+    );
+    println!("  host-vs-guest known write: {known} bytes");
+    println!("  guest private-dirty delta: {guest_delta_kb} KiB");
+    println!("  host memory_in_use rise:   {host_rise} bytes");
+    if !isolated || !token_ok {
+        bail!("private bench isolation failed");
+    }
+    Ok(())
+}
+
+fn spawn_auth_router(cli: &Cli, listen: &str) -> Result<std::process::Child> {
+    let exe = std::env::current_exe().context("current exe")?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--state-dir").arg(&cli.state_dir);
+    cmd.arg("--warm-health-secs")
+        .arg(cli.warm_health_secs.to_string());
+    cmd.arg("serve")
+        .arg("--listen")
+        .arg(listen)
+        .arg("--idle-secs")
+        .arg("0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    cmd.spawn().context("start auth router")
+}
+
+async fn wait_router(listen: &str) -> Result<()> {
+    for _ in 0..40 {
+        if crate::http::request(listen, "GET", "/health", None, None)
+            .map(|(code, _)| code == 200)
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    bail!("auth router did not become ready")
 }
 
 async fn fair_cold(

@@ -290,6 +290,35 @@ export VIRTAX_API_KEY="$(cat .virtax-state/api-key)"
 
 The API key file is `.virtax-state/api-key`. The `export` above reads it without printing it. Do not `echo` `$VIRTAX_API_KEY`.
 
+## Private tenant data (validation pending)
+
+Live validation of this path is pending. Default `bench`, `refresh`, and hibernate behaviour is unchanged unless you opt in.
+
+Each tenant keeps the shared warm base index read-only and adds a small private overlay: a RAM Tantivy index plus an append-only JSONL file on that tenant VM's disk. Queries search base and private, merge by score, and tag each hit as `base` or `private`. `tenant add` mints a random access token and prints it once. State stores only a SHA-256 hash. The router requires `Authorization: Bearer <token>` on that tenant's query and ingest routes. `--no-auth` exists only for bench or a local demo.
+
+```bash
+./target/release/memshard tenant add acme
+# prints the token once; store it now
+./target/release/memshard tenant ingest acme docs.jsonl
+./target/release/memshard query acme alpha
+./target/release/memshard serve --listen 127.0.0.1:8080
+curl -H "Authorization: Bearer $TOKEN" 'http://127.0.0.1:8080/t/acme/query?q=alpha'
+curl -H "Authorization: Bearer $TOKEN" -X POST --data-binary @docs.jsonl 'http://127.0.0.1:8080/t/acme/docs'
+./target/release/memshard tenant ls
+./target/release/memshard status
+```
+
+`memshard refresh` exports each tenant's private docs from the old fork, ingests them into the new fork, and checks count plus checksum before the route switches. If verification fails, refresh aborts and keeps the old fork. During that tenant's switch window the router holds ingest requests for up to 30 s, queries keep going to the old fork, and held writes are replayed onto the new fork after the switch.
+
+Optional measurement flags, still pending a live run:
+
+```bash
+./target/release/memshard bench --tenants 6 --dataset-gib 0.5 --memory-gib 2 --private-docs-mib 1
+./target/release/memshard refresh --dataset-gib 0.5 --under-load --load-secs 20
+```
+
+`--private-docs-mib` is off by default. `--under-load` starts a local router with `--no-auth` for the measurement window.
+
 ## Safety
 
 - Credentials go only to the configured virtax API and are never logged.

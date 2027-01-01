@@ -1,6 +1,7 @@
 //! Small HTTP router. Queries are forwarded by exec into the tenant VM so the
 //! guest server can stay bound to localhost. Idle tenants hibernate; a query wakes them.
 //! last_query times stay in memory. The router never writes a stale state snapshot.
+//! Query and ingest routes require `Authorization: Bearer <token>` unless `--no-auth`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -14,27 +15,42 @@ use tokio::sync::Mutex;
 
 use crate::cli::Cli;
 use crate::guest;
+use crate::hold;
 use crate::inflight;
 use crate::ops::{ensure_awake, hibernate_idle};
+use crate::overlay;
 use crate::state::{validate_tenant_name, GenerationState};
+use crate::token::{self, AuthError};
+
+const MAX_BODY: usize = 32 * 1024 * 1024;
 
 struct Shared {
     last_query: Mutex<BTreeMap<String, u64>>,
     inflight: Mutex<BTreeMap<String, u32>>,
     warm_health_secs: u64,
+    no_auth: bool,
 }
 
-pub async fn serve(cli: &Cli, listen: &str, idle_secs: u64) -> Result<()> {
+pub async fn serve(cli: &Cli, listen: &str, idle_secs: u64, no_auth: bool) -> Result<()> {
     let _ = GenerationState::load(&cli.state_dir)?;
     let cluster = Arc::new(LiveCluster::connect().await?);
     let shared = Arc::new(Shared {
         last_query: Mutex::new(BTreeMap::new()),
         inflight: Mutex::new(BTreeMap::new()),
         warm_health_secs: cli.warm_health_secs,
+        no_auth,
     });
     inflight::store(&cli.state_dir, &BTreeMap::new())?;
     let listener = TcpListener::bind(listen).await?;
-    println!("memshard router listening on {listen}; idle_secs={idle_secs}");
+    if no_auth {
+        println!(
+            "memshard router listening on {listen}; idle_secs={idle_secs}; --no-auth is for bench or local demo only"
+        );
+    } else {
+        println!(
+            "memshard router listening on {listen}; idle_secs={idle_secs}; bearer tokens required"
+        );
+    }
     if idle_secs > 0 {
         let cluster = cluster.clone();
         let state_dir = cli.state_dir.clone();
@@ -79,21 +95,94 @@ pub async fn serve(cli: &Cli, listen: &str, idle_secs: u64) -> Result<()> {
     }
 }
 
+struct Request {
+    method: String,
+    path: String,
+    authorization: Option<String>,
+    body: String,
+}
+
+async fn read_request(stream: &mut TcpStream) -> Result<Request> {
+    let mut buf = Vec::new();
+    let mut tmp = [0_u8; 4096];
+    loop {
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+        if buf.len() > 64 * 1024 {
+            bail!("request headers too large");
+        }
+    }
+    let header_end = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| i + 4)
+        .unwrap_or(buf.len());
+    let header_text = String::from_utf8_lossy(&buf[..header_end]);
+    let mut lines = header_text.lines();
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_owned();
+    let path = parts.next().unwrap_or("/").to_owned();
+    let mut content_length = 0_usize;
+    let mut authorization = None;
+    for line in lines {
+        let lower = line.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("content-length:") {
+            content_length = rest.trim().parse().unwrap_or(0);
+        }
+        if lower.starts_with("authorization:") {
+            authorization = line.split_once(':').map(|(_, v)| v.trim().to_owned());
+        }
+    }
+    if content_length > MAX_BODY {
+        bail!("body too large");
+    }
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < content_length {
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(content_length);
+    Ok(Request {
+        method,
+        path,
+        authorization,
+        body: String::from_utf8_lossy(&body).into_owned(),
+    })
+}
+
 async fn handle(
     mut stream: TcpStream,
     state_dir: &std::path::Path,
     cluster: Arc<LiveCluster>,
     shared: Arc<Shared>,
 ) -> Result<()> {
-    let mut buf = vec![0_u8; 4096];
-    let n = stream.read(&mut buf).await?;
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let path = req
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .unwrap_or("/");
-    let (status, body) = route(path, state_dir, cluster.as_ref(), &shared).await;
+    let req = match read_request(&mut stream).await {
+        Ok(req) => req,
+        Err(err) => {
+            let body = format!(
+                "{{\"error\":\"{}\"}}",
+                redact_error(&err.to_string()).replace('"', "'")
+            );
+            write_response(&mut stream, "400 Bad Request", &body).await?;
+            return Ok(());
+        }
+    };
+    let (status, body) = route(&req, state_dir, cluster.as_ref(), &shared).await;
+    write_response(&mut stream, status, &body).await?;
+    Ok(())
+}
+
+async fn write_response(stream: &mut TcpStream, status: &str, body: &str) -> Result<()> {
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -103,16 +192,21 @@ async fn handle(
 }
 
 async fn route(
-    path: &str,
+    req: &Request,
     state_dir: &std::path::Path,
     cluster: &LiveCluster,
     shared: &Shared,
 ) -> (&'static str, String) {
-    match route_with_retry(path, state_dir, cluster, shared).await {
+    match route_with_retry(req, state_dir, cluster, shared).await {
         Ok(body) => ("200 OK", body),
         Err(err) => {
+            if let Some(auth) = err.downcast_ref::<AuthFail>() {
+                return (auth.0.status(), auth.0.body().into());
+            }
             let msg = redact_error(&err.to_string());
-            let status = if msg.contains("not found") || msg.contains("unknown tenant") {
+            let status = if msg.contains("held ingest") {
+                "503 Service Unavailable"
+            } else if msg.contains("not found") || msg.contains("unknown tenant") {
                 "404 Not Found"
             } else {
                 "500 Internal Server Error"
@@ -125,20 +219,31 @@ async fn route(
     }
 }
 
+#[derive(Debug)]
+struct AuthFail(AuthError);
+
+impl std::fmt::Display for AuthFail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unauthorized")
+    }
+}
+
+impl std::error::Error for AuthFail {}
+
 pub fn redact_error(msg: &str) -> String {
     memshard_killtest::connect::redact(msg)
 }
 
 async fn route_with_retry(
-    path: &str,
+    req: &Request,
     state_dir: &std::path::Path,
     cluster: &LiveCluster,
     shared: &Shared,
 ) -> Result<String> {
-    match route_inner(path, state_dir, cluster, shared).await {
+    match route_inner(req, state_dir, cluster, shared).await {
         Ok(body) => Ok(body),
         Err(err) if machine_disappeared(&err.to_string()) => {
-            route_inner(path, state_dir, cluster, shared).await
+            route_inner(req, state_dir, cluster, shared).await
         }
         Err(err) => Err(err),
     }
@@ -172,27 +277,41 @@ async fn bump_inflight(
 }
 
 async fn route_inner(
-    path: &str,
+    req: &Request,
     state_dir: &std::path::Path,
     cluster: &LiveCluster,
     shared: &Shared,
 ) -> Result<String> {
-    if path.starts_with("/health") {
+    if req.path.starts_with("/health") {
         return Ok("{\"ok\":true}".into());
     }
     // Always reload so a refresh that rewrote state.json is visible immediately.
     let mut state = GenerationState::load(state_dir)?;
-    if path.starts_with("/tenants") {
+    if req.path.starts_with("/tenants") {
         let names: Vec<_> = state.tenants.keys().cloned().collect();
         return Ok(serde_json::to_string(&names)?);
     }
-    let Some(rest) = path.strip_prefix("/t/") else {
+    let Some(rest) = req.path.strip_prefix("/t/") else {
         bail!("not found");
     };
     let (tenant, query) = rest.split_once('/').unwrap_or((rest, ""));
     let tenant = validate_tenant_name(tenant)?;
     if !state.tenants.contains_key(&tenant) {
         bail!("unknown tenant {tenant}");
+    }
+    let stored_hash = state
+        .tenants
+        .get(&tenant)
+        .map(|t| t.token_hash.clone())
+        .unwrap_or_default();
+    let presented = req
+        .authorization
+        .as_deref()
+        .and_then(token::bearer_from_header);
+    if query.starts_with("query") || query.starts_with("docs") {
+        if let Err(err) = token::authorize(presented, &stored_hash, shared.no_auth) {
+            return Err(AuthFail(err).into());
+        }
     }
     ensure_awake(cluster, &mut state, &tenant).await?;
     if state
@@ -213,11 +332,20 @@ async fn route_inner(
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("unknown tenant {tenant}"))?;
     bump_inflight(state_dir, shared, &record.machine_id, 1).await?;
-    let result =
-        serve_tenant_request(query, cluster, &state, &record, shared.warm_health_secs).await;
+    let result = serve_tenant_request(TenantCall {
+        req,
+        query,
+        cluster,
+        state: &state,
+        record: &record,
+        warm_health_secs: shared.warm_health_secs,
+        state_dir,
+        tenant: &tenant,
+    })
+    .await;
     let _ = bump_inflight(state_dir, shared, &record.machine_id, -1).await;
     let body = result?;
-    if query.starts_with("query") || query.starts_with("health") {
+    if query.starts_with("query") || query.starts_with("health") || query.starts_with("docs") {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -227,13 +355,26 @@ async fn route_inner(
     Ok(body)
 }
 
-async fn serve_tenant_request(
-    query: &str,
-    cluster: &LiveCluster,
-    state: &GenerationState,
-    record: &crate::state::TenantRecord,
+struct TenantCall<'a> {
+    req: &'a Request,
+    query: &'a str,
+    cluster: &'a LiveCluster,
+    state: &'a GenerationState,
+    record: &'a crate::state::TenantRecord,
     warm_health_secs: u64,
-) -> Result<String> {
+    state_dir: &'a std::path::Path,
+    tenant: &'a str,
+}
+
+async fn serve_tenant_request(call: TenantCall<'_>) -> Result<String> {
+    let req = call.req;
+    let query = call.query;
+    let cluster = call.cluster;
+    let state = call.state;
+    let record = call.record;
+    let warm_health_secs = call.warm_health_secs;
+    let state_dir = call.state_dir;
+    let tenant = call.tenant;
     if query.starts_with("health") {
         guest::wait_health(cluster, &record.machine_id, &state.run_id, warm_health_secs).await?;
         return Ok("{\"ok\":true}".into());
@@ -252,6 +393,39 @@ async fn serve_tenant_request(
             warm_health_secs,
         )
         .await;
+    }
+    if query.starts_with("docs") {
+        if req.method != "POST" {
+            bail!("not found");
+        }
+        if hold::is_held(state_dir, tenant) {
+            let id = hold::enqueue(state_dir, tenant, &req.body)?;
+            let done = hold::wait_done(
+                state_dir,
+                tenant,
+                id.as_str(),
+                Duration::from_secs(hold::HOLD_SECS),
+            )
+            .await?;
+            if let Some(err) = done.error {
+                bail!("held ingest failed: {err}");
+            }
+            return Ok("{\"ok\":true,\"held\":true}".into());
+        }
+        let export = overlay::ingest_bytes(
+            cluster,
+            &record.machine_id,
+            req.body.as_bytes(),
+            &state.run_id,
+            warm_health_secs,
+        )
+        .await?;
+        return Ok(serde_json::json!({
+            "ok": true,
+            "count": export.count,
+            "checksum": export.checksum
+        })
+        .to_string());
     }
     bail!("not found");
 }

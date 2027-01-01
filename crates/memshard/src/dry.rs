@@ -41,16 +41,29 @@ fn command_name(command: &Command) -> String {
         Command::Tenant {
             command: TenantCommand::Ls,
         } => "tenant ls".into(),
+        Command::Tenant {
+            command: TenantCommand::Ingest { name, file },
+        } => format!("tenant ingest {name} {}", file.display()),
         Command::Query { tenant, q, .. } => format!("query {tenant} {q}"),
-        Command::Serve { listen, idle_secs } => {
-            format!("serve --listen {listen} --idle-secs {idle_secs}")
-        }
+        Command::Serve {
+            listen,
+            idle_secs,
+            no_auth,
+        } => format!("serve --listen {listen} --idle-secs {idle_secs} --no-auth {no_auth}"),
         Command::Status => "status".into(),
         Command::Down { list_only } => format!("down list_only={list_only}"),
-        Command::Bench { tenants, .. } => format!("bench --tenants {tenants}"),
+        Command::Bench {
+            tenants,
+            private_docs_mib,
+            ..
+        } => format!("bench --tenants {tenants} --private-docs-mib {private_docs_mib}"),
         Command::Refresh {
             dataset_gib,
             drain_secs,
-        } => format!("refresh --dataset-gib {dataset_gib} --drain-secs {drain_secs}"),
+            under_load,
+            load_secs,
+        } => format!(
+            "refresh --dataset-gib {dataset_gib} --drain-secs {drain_secs} --under-load {under_load} --load-secs {load_secs}"
+        ),
     }
 }

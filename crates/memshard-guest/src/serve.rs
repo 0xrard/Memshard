@@ -1,6 +1,6 @@
 //! Tiny HTTP query server bound to localhost. Forks keep this process from the point.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
@@ -10,8 +10,11 @@ use anyhow::{Context, Result};
 use tantivy::Index;
 
 use crate::index;
+use crate::private::{self, Overlay};
 
-pub fn serve(dir: &Path, listen: &str, ram: bool) -> Result<()> {
+const MAX_BODY: usize = 32 * 1024 * 1024;
+
+pub fn serve_with_private(dir: &Path, listen: &str, ram: bool, jsonl: &Path) -> Result<()> {
     let index = if ram {
         index::load_into_ram(dir)?
     } else {
@@ -21,37 +24,65 @@ pub fn serve(dir: &Path, listen: &str, ram: bool) -> Result<()> {
     // rebuild Tantivy state on every request.
     let reader = index::open_reader(&index)?;
     let _ = index::search_with(&reader, &index, "alpha", 10)?;
+    let overlay = Overlay::open(jsonl)?;
     let index = Arc::new(index);
     let reader = Arc::new(reader);
+    let overlay = Arc::new(overlay);
     let listener = TcpListener::bind(listen).with_context(|| format!("bind {listen}"))?;
     eprintln!("memshard-guest serving on {listen}");
     for stream in listener.incoming() {
         let stream = stream?;
         let index = Arc::clone(&index);
         let reader = Arc::clone(&reader);
+        let overlay = Arc::clone(&overlay);
         std::thread::spawn(move || {
-            let _ = handle(stream, &reader, &index);
+            let _ = handle(stream, &reader, &index, &overlay);
         });
     }
     Ok(())
 }
 
-fn handle(mut stream: TcpStream, index_reader: &tantivy::IndexReader, index: &Index) -> Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+fn handle(
+    mut stream: TcpStream,
+    index_reader: &tantivy::IndexReader,
+    index: &Index,
+    overlay: &Overlay,
+) -> Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
     reader.read_line(&mut request_line)?;
-    // Drain headers.
+    let mut content_length = 0_usize;
     loop {
         let mut line = String::new();
         reader.read_line(&mut line)?;
         if line == "\r\n" || line == "\n" || line.is_empty() {
             break;
         }
+        let lower = line.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("content-length:") {
+            content_length = rest.trim().parse().unwrap_or(0);
+        }
     }
-    let path = request_line.split_whitespace().nth(1).unwrap_or("/");
-    let (status, body) = route(path, index_reader, index);
+    if content_length > MAX_BODY {
+        let body = "{\"error\":\"body too large\"}";
+        let response = format!(
+            "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes())?;
+        return Ok(());
+    }
+    let mut body_bytes = vec![0_u8; content_length];
+    if content_length > 0 {
+        reader.read_exact(&mut body_bytes)?;
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET");
+    let path = parts.next().unwrap_or("/");
+    let body_text = String::from_utf8_lossy(&body_bytes);
+    let (status, body) = route(method, path, &body_text, index_reader, index, overlay);
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -60,7 +91,14 @@ fn handle(mut stream: TcpStream, index_reader: &tantivy::IndexReader, index: &In
     Ok(())
 }
 
-fn route(path: &str, reader: &tantivy::IndexReader, index: &Index) -> (&'static str, String) {
+fn route(
+    method: &str,
+    path: &str,
+    body: &str,
+    reader: &tantivy::IndexReader,
+    index: &Index,
+    overlay: &Overlay,
+) -> (&'static str, String) {
     if path.starts_with("/health") {
         return ("200 OK", "{\"ok\":true}".into());
     }
@@ -69,15 +107,54 @@ fn route(path: &str, reader: &tantivy::IndexReader, index: &Index) -> (&'static 
         let n = query_param(path, "n")
             .and_then(|v| v.parse().ok())
             .unwrap_or(10);
-        return match index::search_with(reader, index, &q, n) {
-            Ok(hits) => ("200 OK", format!("{{\"hits\":{hits}}}")),
+        return match merged_query(reader, index, overlay, &q, n) {
+            Ok(json) => ("200 OK", json),
             Err(err) => (
                 "500 Internal Server Error",
                 format!("{{\"error\":\"{err}\"}}"),
             ),
         };
     }
+    if method == "POST" && path.starts_with("/docs") {
+        return match overlay.ingest_jsonl(body) {
+            Ok(export) => (
+                "200 OK",
+                serde_json::json!({"ok":true,"count":export.count,"checksum":export.checksum})
+                    .to_string(),
+            ),
+            Err(err) => ("400 Bad Request", format!("{{\"error\":\"{err}\"}}")),
+        };
+    }
+    if path.starts_with("/export") {
+        return match serde_json::to_string(&overlay.export()) {
+            Ok(json) => ("200 OK", json),
+            Err(err) => (
+                "500 Internal Server Error",
+                format!("{{\"error\":\"{err}\"}}"),
+            ),
+        };
+    }
+    if path.starts_with("/private") {
+        let export = overlay.export();
+        return (
+            "200 OK",
+            serde_json::json!({"count":export.count,"checksum":export.checksum}).to_string(),
+        );
+    }
     ("404 Not Found", "{\"error\":\"not found\"}".into())
+}
+
+fn merged_query(
+    reader: &tantivy::IndexReader,
+    index: &Index,
+    overlay: &Overlay,
+    q: &str,
+    n: usize,
+) -> Result<String> {
+    let base = private::search_index(reader, index, q, n, "base")?;
+    let private_hits = overlay.search(q, n)?;
+    let merged = private::merge_hits(base, private_hits, n);
+    Ok(private::query_json(&merged))
 }
 
 fn query_param(path: &str, key: &str) -> Option<String> {
@@ -186,10 +263,25 @@ fn urlencoding_lite(raw: &str) -> String {
 }
 
 fn parse_hits(body: &str) -> Option<u64> {
-    body.split("\"hits\":")
-        .nth(1)
-        .and_then(|rest| rest.split('}').next())
-        .and_then(|n| n.parse::<u64>().ok())
+    let rest = body.split("\"hits\":").nth(1)?;
+    let digits: String = rest
+        .chars()
+        .skip_while(|c| c.is_whitespace())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
+pub fn ingest_once(addr: &str, jsonl: &str) -> Result<(u16, String)> {
+    http_post(addr, "/docs", jsonl)
+}
+
+pub fn export_once(addr: &str) -> Result<(u16, String)> {
+    http_get(addr, "/export")
+}
+
+pub fn private_once(addr: &str) -> Result<(u16, String)> {
+    http_get(addr, "/private")
 }
 
 /// GET `/health`. This path returns `{"ok":true}` and does not search the index.
@@ -211,9 +303,27 @@ fn percentile(sorted: &[u64], pct: u64) -> u64 {
 }
 
 fn http_get(addr: &str, path: &str) -> Result<(u16, String)> {
+    http_exchange(addr, "GET", path, None)
+}
+
+fn http_post(addr: &str, path: &str, body: &str) -> Result<(u16, String)> {
+    http_exchange(addr, "POST", path, Some(body))
+}
+
+fn http_exchange(
+    addr: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<(u16, String)> {
     let mut stream = TcpStream::connect(addr).with_context(|| format!("connect {addr}"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(15)))?;
-    let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+    let payload = body.unwrap_or("");
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
     stream.write_all(req.as_bytes())?;
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
@@ -299,6 +409,7 @@ mod tests {
     #[test]
     fn parse_hits_requires_hits_field() {
         assert_eq!(parse_hits("{\"hits\":3}"), Some(3));
+        assert_eq!(parse_hits("{\"hits\":3,\"results\":[]}"), Some(3));
         assert_eq!(parse_hits("{\"error\":\"boom\"}"), None);
     }
 }

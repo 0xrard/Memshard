@@ -20,6 +20,11 @@ pub struct TenantRecord {
     pub hibernated: bool,
     #[serde(default)]
     pub last_query_unix: u64,
+    /// SHA-256 hex of the tenant access token. The plaintext is never stored.
+    #[serde(default)]
+    pub token_hash: String,
+    #[serde(default)]
+    pub private_docs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -200,6 +205,8 @@ mod tests {
                 ready: true,
                 hibernated: false,
                 last_query_unix: 10,
+                token_hash: String::new(),
+                private_docs: 0,
             },
         );
         let state = GenerationState {

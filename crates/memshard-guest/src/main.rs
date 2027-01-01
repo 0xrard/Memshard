@@ -5,8 +5,10 @@
 
 mod dataset;
 mod index;
+mod private;
 mod probe;
 mod serve;
+mod sha256;
 mod smaps;
 
 use std::path::PathBuf;
@@ -43,7 +45,7 @@ enum Command {
         #[arg(long)]
         ram: bool,
     },
-    /// Serve read-only queries from an index already loaded in RAM.
+    /// Serve queries from the shared RAM index plus the private overlay.
     Serve {
         #[arg(long, default_value = "/var/lib/memshard/index")]
         dir: PathBuf,
@@ -52,6 +54,26 @@ enum Command {
         /// Load the on-disk index into a RAM directory before serving.
         #[arg(long)]
         ram: bool,
+        /// Append-only private JSONL on the tenant disk.
+        #[arg(long, default_value = private::DEFAULT_JSONL)]
+        private_jsonl: PathBuf,
+    },
+    /// POST JSONL documents into the local private overlay.
+    Ingest {
+        #[arg(long, default_value = "127.0.0.1:18080")]
+        addr: String,
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Dump private docs with a count and a checksum.
+    Export {
+        #[arg(long, default_value = "127.0.0.1:18080")]
+        addr: String,
+    },
+    /// Print private doc count and checksum.
+    Private {
+        #[arg(long, default_value = "127.0.0.1:18080")]
+        addr: String,
     },
     /// Probe `/health` only. Does not search the index.
     Health {
@@ -115,7 +137,41 @@ fn main() -> Result<()> {
             println!("index_ms={}", started.elapsed().as_millis());
             Ok(())
         }
-        Command::Serve { dir, listen, ram } => serve::serve(&dir, &listen, ram),
+        Command::Serve {
+            dir,
+            listen,
+            ram,
+            private_jsonl,
+        } => serve::serve_with_private(&dir, &listen, ram, &private_jsonl),
+        Command::Ingest { addr, file } => {
+            let body = std::fs::read_to_string(&file)
+                .with_context(|| format!("read {}", file.display()))?;
+            let (code, out) = serve::ingest_once(&addr, &body)?;
+            println!("{out}");
+            if code == 200 {
+                Ok(())
+            } else {
+                anyhow::bail!("ingest returned HTTP {code}");
+            }
+        }
+        Command::Export { addr } => {
+            let (code, out) = serve::export_once(&addr)?;
+            println!("{out}");
+            if code == 200 {
+                Ok(())
+            } else {
+                anyhow::bail!("export returned HTTP {code}");
+            }
+        }
+        Command::Private { addr } => {
+            let (code, out) = serve::private_once(&addr)?;
+            println!("{out}");
+            if code == 200 {
+                Ok(())
+            } else {
+                anyhow::bail!("private stats returned HTTP {code}");
+            }
+        }
         Command::Health { addr } => {
             serve::check_health(&addr)?;
             println!("{{\"ok\":true}}");

@@ -13,16 +13,31 @@ use memshard_killtest::live::LiveCluster;
 
 use crate::cli::{Cli, Command};
 use crate::guest;
+use crate::hold;
 use crate::inflight;
 use crate::measure;
 use crate::ops::{remove_tenant, replacement_resource_key, start_tenant};
+use crate::overlay::{self, verify_rebase};
 use crate::state::GenerationState;
 
 pub async fn refresh_generation(cli: &Cli, dataset_gib: f64) -> Result<()> {
-    let drain_secs = match &cli.command {
-        Command::Refresh { drain_secs, .. } => *drain_secs,
-        _ => 3,
+    let (drain_secs, under_load, load_secs) = match &cli.command {
+        Command::Refresh {
+            drain_secs,
+            under_load,
+            load_secs,
+            ..
+        } => (*drain_secs, *under_load, *load_secs),
+        _ => (3, false, 20),
     };
+    if under_load {
+        return crate::under_load::refresh_under_load(cli, dataset_gib, drain_secs, load_secs)
+            .await;
+    }
+    refresh_generation_inner(cli, dataset_gib, drain_secs).await
+}
+
+pub async fn refresh_generation_inner(cli: &Cli, dataset_gib: f64, drain_secs: u64) -> Result<()> {
     let old = GenerationState::load(&cli.state_dir)?;
     let cluster = Arc::new(LiveCluster::connect().await?);
     let guest_bytes = crate::ops::read_guest(cli)?;
@@ -114,8 +129,16 @@ pub async fn refresh_generation(cli: &Cli, dataset_gib: f64) -> Result<()> {
             .get(&name)
             .cloned()
             .with_context(|| format!("missing tenant {name}"))?;
+        hold::set_hold(&cli.state_dir, &name, true)?;
+        let exported = overlay::export_private(
+            cluster.as_ref(),
+            &old_tenant.machine_id,
+            &run_id,
+            cli.warm_health_secs,
+        )
+        .await?;
         let resource_key = replacement_resource_key(&name, next_gen);
-        let record = start_tenant(
+        let mut record = start_tenant(
             cluster.as_ref(),
             &live,
             &name,
@@ -123,9 +146,46 @@ pub async fn refresh_generation(cli: &Cli, dataset_gib: f64) -> Result<()> {
             cli.warm_health_secs,
         )
         .await?;
-        live.tenants.insert(name.clone(), record);
+        record.token_hash = old_tenant.token_hash.clone();
+        if exported.count > 0 {
+            if let Err(err) = overlay::ingest_bytes(
+                cluster.as_ref(),
+                &record.machine_id,
+                exported.jsonl.as_bytes(),
+                &run_id,
+                cli.warm_health_secs,
+            )
+            .await
+            {
+                let _ = remove_tenant(cluster.as_ref(), &run_id, &record).await;
+                let _ = hold::set_hold(&cli.state_dir, &name, false);
+                return Err(err.context(format!(
+                    "private rebase ingest failed for {name}; old fork kept"
+                )));
+            }
+        }
+        let verified = overlay::export_private(
+            cluster.as_ref(),
+            &record.machine_id,
+            &run_id,
+            cli.warm_health_secs,
+        )
+        .await?;
+        if let Err(err) = verify_rebase(&exported, &verified) {
+            let _ = remove_tenant(cluster.as_ref(), &run_id, &record).await;
+            let _ = hold::set_hold(&cli.state_dir, &name, false);
+            return Err(err.context(format!(
+                "private rebase verification failed for {name}; old fork kept"
+            )));
+        }
+        record.private_docs = verified.count;
+        live.tenants.insert(name.clone(), record.clone());
         live.save(&cli.state_dir)?;
         println!("routing for {name} switched to generation {next_gen}");
+        let replayed = replay_held(cluster.as_ref(), cli, &run_id, &name, &record.machine_id).await;
+        hold::set_hold(&cli.state_dir, &name, false)?;
+        replayed?;
+        hold::clear_queue(&cli.state_dir, &name)?;
         let left = inflight::wait_drained(
             &cli.state_dir,
             &old_tenant.machine_id,
@@ -149,6 +209,34 @@ pub async fn refresh_generation(cli: &Cli, dataset_gib: f64) -> Result<()> {
     Ok(())
 }
 
+async fn replay_held(
+    cluster: &dyn ClusterApi,
+    cli: &Cli,
+    run_id: &str,
+    tenant: &str,
+    machine_id: &str,
+) -> Result<()> {
+    let pending = hold::pending(&cli.state_dir, tenant);
+    for write in pending {
+        match overlay::ingest_bytes(
+            cluster,
+            machine_id,
+            write.body.as_bytes(),
+            run_id,
+            cli.warm_health_secs,
+        )
+        .await
+        {
+            Ok(_) => hold::mark_done(&cli.state_dir, tenant, &write.id, None)?,
+            Err(err) => {
+                hold::mark_done(&cli.state_dir, tenant, &write.id, Some(err.to_string()))?;
+                return Err(err);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,6 +250,12 @@ mod tests {
         assert!(switch < drain && drain < remove);
         assert!(src.contains("old tenants still serving"));
         assert!(src.contains("previous point"));
+        assert!(src.contains("verify_rebase"));
+        assert!(src.contains("old fork kept"));
+        let export = src.find("export_private").unwrap();
+        let switch = src.find("routing for {name} switched").unwrap();
+        let replay = src.find("replay_held").unwrap();
+        assert!(export < switch && switch < replay);
     }
 
     #[test]

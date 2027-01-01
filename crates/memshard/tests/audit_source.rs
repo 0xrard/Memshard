@@ -34,7 +34,17 @@ fn live_ops_go_through_owned_cluster_api() {
 
 #[test]
 fn credentials_are_never_printed() {
-    for name in ["main.rs", "ops.rs", "bench.rs", "router.rs", "dry.rs"] {
+    for name in [
+        "main.rs",
+        "ops.rs",
+        "bench.rs",
+        "router.rs",
+        "dry.rs",
+        "token.rs",
+        "overlay.rs",
+        "under_load.rs",
+        "refresh.rs",
+    ] {
         let text = src(name);
         assert!(!text.contains("VIRTAX_API_KEY"));
         assert!(!text.to_lowercase().contains("println!(\"{key"));

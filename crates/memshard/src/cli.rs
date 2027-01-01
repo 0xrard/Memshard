@@ -62,6 +62,9 @@ pub enum Command {
         /// Hibernate a tenant after this many idle seconds. 0 disables hibernate.
         #[arg(long, default_value_t = 120)]
         idle_secs: u64,
+        /// Bench or local demo only. Disables per-tenant bearer tokens.
+        #[arg(long)]
+        no_auth: bool,
     },
     /// Print tenants, current point, and worker memory from the API.
     Status,
@@ -83,6 +86,9 @@ pub enum Command {
         /// Keep tenants and the point after the bench.
         #[arg(long)]
         keep: bool,
+        /// Ingest this many MiB of unique private docs per tenant. 0 keeps the default bench.
+        #[arg(long, default_value_t = 0)]
+        private_docs_mib: u64,
     },
     /// Build a new generation, start replacement tenants, switch routing, remove old forks.
     Refresh {
@@ -91,6 +97,12 @@ pub enum Command {
         /// Seconds to wait for in-flight queries on an old fork after the route switches.
         #[arg(long, default_value_t = 3)]
         drain_secs: u64,
+        /// Run continuous queries and ingests through a local --no-auth router during refresh.
+        #[arg(long)]
+        under_load: bool,
+        /// Seconds of query/ingest load when --under-load is set.
+        #[arg(long, default_value_t = 20)]
+        load_secs: u64,
     },
 }
 
@@ -110,7 +122,16 @@ pub enum IndexCommand {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum TenantCommand {
-    Add { name: String },
-    Rm { name: String },
+    Add {
+        name: String,
+    },
+    Rm {
+        name: String,
+    },
     Ls,
+    /// Ingest private JSONL documents into one tenant.
+    Ingest {
+        name: String,
+        file: PathBuf,
+    },
 }
