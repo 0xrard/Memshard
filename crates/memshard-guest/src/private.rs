@@ -1,16 +1,18 @@
 //! Per-tenant private overlay. The shared base index stays read-only.
-//! Private docs live in a small RAM index and an append-only JSONL file.
+//! Private docs live in a disk-backed Tantivy index and an append-only JSONL file.
 //! The Tantivy writer is created for one batch, committed, and dropped.
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use tantivy::collector::TopDocs;
-use tantivy::directory::RamDirectory;
+use tantivy::directory::MmapDirectory;
+use tantivy::indexer::NoMergePolicy;
 use tantivy::query::QueryParser;
 use tantivy::schema::Value;
 use tantivy::{doc, Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument};
@@ -48,6 +50,7 @@ struct Record {
 
 pub struct Overlay {
     jsonl: PathBuf,
+    index_dir: PathBuf,
     index: Index,
     reader: IndexReader,
     write_lock: Mutex<()>,
@@ -62,9 +65,19 @@ impl Overlay {
         if !jsonl.exists() {
             File::create(jsonl).with_context(|| format!("create {}", jsonl.display()))?;
         }
+        let index_dir = jsonl
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("private-index");
+        if index_dir.exists() {
+            std::fs::remove_dir_all(&index_dir)
+                .with_context(|| format!("reset {}", index_dir.display()))?;
+        }
+        std::fs::create_dir_all(&index_dir)
+            .with_context(|| format!("create {}", index_dir.display()))?;
         let schema = schema();
-        let index = Index::open_or_create(RamDirectory::create(), schema.clone())
-            .context("create private RAM index")?;
+        let mmap = MmapDirectory::open(&index_dir).context("open private mmap directory")?;
+        let index = Index::open_or_create(mmap, schema.clone()).context("create private index")?;
         let reader = index
             .reader_builder()
             .reload_policy(ReloadPolicy::Manual)
@@ -72,11 +85,13 @@ impl Overlay {
             .context("private reader")?;
         let overlay = Self {
             jsonl: jsonl.to_path_buf(),
+            index_dir,
             index,
             reader,
             write_lock: Mutex::new(()),
         };
         overlay.replay_jsonl()?;
+        overlay.drop_file_cache();
         Ok(overlay)
     }
 
@@ -99,49 +114,48 @@ impl Overlay {
             bail!("ingest body contained no JSONL documents");
         }
         drop(_guard);
-        Ok(self.export())
+        let export = self.export();
+        release_heap();
+        Ok(export)
     }
 
     fn index_reader<R: BufRead>(&self, reader: R, append: bool) -> Result<u64> {
-        let mut batch = Vec::new();
-        let mut batch_bytes = 0_usize;
-        let mut added = 0_u64;
-        let mut out = if append {
-            Some(
-                OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&self.jsonl)
-                    .with_context(|| format!("append {}", self.jsonl.display()))?,
-            )
-        } else {
-            None
-        };
+        let mut lines = Vec::new();
         for line in reader.lines() {
             let line = line?;
             if line.trim().is_empty() {
                 continue;
             }
             let _: Record = serde_json::from_str(&line).context("parse private JSONL line")?;
-            if let Some(file) = out.as_mut() {
-                writeln!(file, "{line}")?;
+            lines.push(line);
+        }
+        if append && !lines.is_empty() {
+            let mut out = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.jsonl)
+                .with_context(|| format!("append {}", self.jsonl.display()))?;
+            for line in &lines {
+                writeln!(out, "{line}")?;
             }
+            out.sync_all()?;
+            drop_cache(&self.jsonl);
+        }
+        let mut batch = Vec::new();
+        let mut batch_bytes = 0_usize;
+        for line in &lines {
             batch_bytes = batch_bytes.saturating_add(line.len() + 1);
-            batch.push(line);
-            added += 1;
+            batch.push(line.clone());
             if batch_bytes >= INGEST_BATCH_BYTES {
                 self.commit_batch(&batch)?;
                 batch.clear();
                 batch_bytes = 0;
             }
         }
-        if let Some(file) = out.as_mut() {
-            file.sync_all()?;
-        }
         if !batch.is_empty() {
             self.commit_batch(&batch)?;
         }
-        Ok(added)
+        Ok(lines.len() as u64)
     }
 
     fn commit_batch(&self, lines: &[String]) -> Result<()> {
@@ -154,6 +168,7 @@ impl Overlay {
             .index
             .writer_with_num_threads(1, WRITER_BUDGET_BYTES)
             .context("private writer")?;
+        writer.set_merge_policy(Box::new(NoMergePolicy));
         for line in lines {
             let record: Record = serde_json::from_str(line).context("parse private JSONL line")?;
             writer.add_document(doc!(
@@ -168,8 +183,14 @@ impl Overlay {
             .wait_merging_threads()
             .context("drop private writer")?;
         self.reader.reload().context("reload private reader")?;
+        self.drop_file_cache();
         release_heap();
         Ok(())
+    }
+
+    fn drop_file_cache(&self) {
+        drop_cache(&self.jsonl);
+        drop_cache_dir(&self.index_dir);
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Hit>> {
@@ -248,6 +269,53 @@ pub fn query_json(hits: &[Hit]) -> String {
 
 pub fn checksum_jsonl(jsonl: &str) -> String {
     sha256::hex_digest(jsonl.as_bytes())
+}
+
+/// Drop cached file pages so guest RAM can fall after ingest.
+pub fn drop_cache(path: &Path) {
+    let Ok(file) = File::open(path) else {
+        return;
+    };
+    #[cfg(target_os = "linux")]
+    {
+        const POSIX_FADV_DONTNEED: i32 = 4;
+        extern "C" {
+            fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+        }
+        unsafe {
+            posix_fadvise(file.as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED);
+        }
+    }
+    let _ = file;
+}
+
+fn drop_cache_dir(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            drop_cache(&path);
+        }
+    }
+}
+
+/// Make glibc return free heap pages promptly. The guest binary is started
+/// without a custom environment, so this cannot rely on MALLOC_* vars.
+pub fn configure_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        const M_TRIM_THRESHOLD: i32 = -1;
+        const M_ARENA_MAX: i32 = -8;
+        extern "C" {
+            fn mallopt(param: i32, value: i32) -> i32;
+        }
+        unsafe {
+            mallopt(M_ARENA_MAX, 1);
+            mallopt(M_TRIM_THRESHOLD, 0);
+        }
+    }
 }
 
 /// Ask glibc to return free heap pages. No-op on other libcs.
@@ -441,5 +509,26 @@ mod tests {
         assert!(overlay.search("batch-body-0", 5).unwrap().len() == 1);
         let last = format!("batch-body-{}", n - 1);
         assert_eq!(overlay.search(&last, 5).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn rejected_ingest_does_not_partially_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private.jsonl");
+        let overlay = Overlay::open(&path).unwrap();
+        overlay
+            .ingest_jsonl("{\"id\":1,\"tenant\":0,\"title\":\"one\",\"body\":\"keep-me\"}\n")
+            .unwrap();
+        let err = overlay
+            .ingest_jsonl(
+                "{\"id\":2,\"tenant\":0,\"title\":\"two\",\"body\":\"partial-token\"}\n{not-json\n",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("parse private JSONL line"));
+        let export = overlay.export();
+        assert_eq!(export.count, 1);
+        assert!(!export.jsonl.contains("partial-token"));
+        assert!(overlay.search("partial-token", 5).unwrap().is_empty());
+        assert_eq!(overlay.search("keep-me", 5).unwrap().len(), 1);
     }
 }

@@ -292,9 +292,9 @@ The API key file is `.virtax-state/api-key`. The `export` above reads it without
 
 ## Private tenant data (validation pending)
 
-Live validation of the memory-overhead and hold-queue fixes is pending. Default `bench`, `refresh`, and hibernate behaviour is unchanged unless you opt in.
+Live validation of the remaining lost-write and private-RAM fixes is pending. Default `bench`, `refresh`, and hibernate behaviour is unchanged unless you opt in.
 
-Each tenant keeps the shared warm base index read-only and adds a small private overlay: a RAM Tantivy index plus an append-only JSONL file on that tenant VM's disk. Queries search base and private, merge by score, and tag each hit as `base` or `private`. `tenant add` mints a random access token and prints it once. State stores only a SHA-256 hash. The router requires `Authorization: Bearer <token>` on that tenant's query, ingest, and health routes, and on `GET /tenants`. Unknown tenants return 401 when auth is on. Tenant health does not wake a hibernated VM. `--no-auth` exists only for bench or a local demo.
+Each tenant keeps the shared warm base index read-only and adds a small private overlay: a disk-backed Tantivy index plus an append-only JSONL file on that tenant VM's disk. Queries search base and private, merge by score, and tag each hit as `base` or `private`. `tenant add` mints a random access token and prints it once. State stores only a SHA-256 hash. The router requires `Authorization: Bearer <token>` on that tenant's query, ingest, and health routes, and on `GET /tenants`. Unknown tenants return 401 when auth is on. Tenant health does not wake a hibernated VM. `--no-auth` exists only for bench or a local demo.
 
 ```bash
 ./target/release/memshard tenant add acme
@@ -308,9 +308,9 @@ curl -H "Authorization: Bearer $TOKEN" -X POST --data-binary @docs.jsonl 'http:/
 ./target/release/memshard status
 ```
 
-`memshard refresh` exports each tenant's private docs from the old fork, ingests them into the new fork, and checks count plus checksum before the route switches. If verification fails, refresh aborts and keeps the old fork. During that tenant's switch window the router holds ingest requests for up to 30 s, queries keep going to the old fork, and held writes are replayed onto the new fork after the switch. The hold flag is cleared before a final replay pass. Each held write is its own file; the router removes that file after it sees completion.
+`memshard refresh` sets the tenant hold under the hold-dir lock, waits for in-flight direct writes to finish, then exports each tenant's private docs from the old fork, ingests them into the new fork, and checks count plus checksum before the route switches. If verification fails, refresh aborts and keeps the old fork. During that tenant's switch window the router holds ingest requests for up to 30 s, queries keep going to the old fork, and held writes are replayed onto the new fork after the switch. The hold flag is cleared before a final replay pass. Each held write is its own file; the router removes that file after it sees completion. `refresh --under-load` fails unless acked writes equal the increase in private doc counts and the expected doc-id checksum matches the landed docs.
 
-Private ingest is chunked into 4 MiB batches. The guest private writer uses one thread and Tantivy's minimum budget, then drops the writer after each commit. `--private-docs-mib` reports host `memory_in_use` before ingest and after a short settle, plus host delta / private bytes. A 64 MiB guest `touch-mem` probe runs before bulk ingest and prints guest dirty/RSS against the host rise.
+Private ingest is chunked into 4 MiB batches. Temp ingest files live under `/var/lib/memshard`, not `/tmp`. The guest private writer uses one thread, Tantivy's minimum budget, and no merges, then drops the writer after each commit. The serve process sets glibc to return free heap immediately and asks the kernel to drop cached file pages. `--private-docs-mib` reports host `memory_in_use` before ingest and after a short settle, plus host delta / private bytes, and prints guest serve RSS, helper RSS, page cache, and `/tmp` usage at each ingest step. A 64 MiB guest `touch-mem` probe runs before bulk ingest; the bench samples host memory for up to 15 s and keeps the maximum rise.
 
 Optional measurement flags:
 

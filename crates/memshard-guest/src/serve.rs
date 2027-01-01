@@ -15,6 +15,7 @@ use crate::private::{self, Overlay};
 const MAX_BODY: usize = 8 * 1024 * 1024;
 
 pub fn serve_with_private(dir: &Path, listen: &str, ram: bool, jsonl: &Path) -> Result<()> {
+    private::configure_allocator();
     let index = if ram {
         index::load_into_ram(dir)?
     } else {
@@ -110,6 +111,7 @@ fn handle(
         body.len()
     );
     stream.write_all(response.as_bytes())?;
+    private::release_heap();
     Ok(())
 }
 
@@ -317,6 +319,7 @@ pub fn ingest_file(addr: &str, path: &Path) -> Result<(u16, String)> {
     if !batch.is_empty() {
         last = http_post(addr, "/docs", &batch)?;
     }
+    private::drop_cache(path);
     Ok(last)
 }
 

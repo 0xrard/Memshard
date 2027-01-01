@@ -94,6 +94,15 @@ impl Drop for DirLock {
     }
 }
 
+fn flock_shared(file: &File) -> Result<()> {
+    const LOCK_SH: i32 = 1;
+    let rc = unsafe { flock(file.as_raw_fd(), LOCK_SH) };
+    if rc != 0 {
+        anyhow::bail!("flock shared failed");
+    }
+    Ok(())
+}
+
 fn flock_exclusive(file: &File) -> Result<()> {
     const LOCK_EX: i32 = 2;
     let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX) };
@@ -130,6 +139,43 @@ pub fn set_hold(state_dir: &Path, tenant: &str, held: bool) -> Result<()> {
 
 pub fn is_held(state_dir: &Path, tenant: &str) -> bool {
     hold_flag_path(state_dir, tenant).exists()
+}
+
+/// Shared lock held for the whole direct ingest. Refresh takes the exclusive
+/// hold-dir lock, so it cannot export until in-flight direct writes finish.
+pub struct DirectGuard {
+    file: File,
+}
+
+impl Drop for DirectGuard {
+    fn drop(&mut self) {
+        let _ = flock_unlock(&self.file);
+    }
+}
+
+/// Decide hold vs direct write under the hold-dir lock.
+/// `Ok(None)` means the tenant is held and the caller must enqueue.
+/// `Ok(Some(guard))` means the caller may write directly and must keep the
+/// guard until that write finishes.
+pub fn admit_write(state_dir: &Path, tenant: &str) -> Result<Option<DirectGuard>> {
+    fs::create_dir_all(queue_dir(state_dir, tenant))?;
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_path(state_dir, tenant))?;
+    flock_shared(&file)?;
+    if is_held(state_dir, tenant) {
+        let _ = flock_unlock(&file);
+        return Ok(None);
+    }
+    Ok(Some(DirectGuard { file }))
+}
+
+/// Block until no direct writer still holds the shared lock.
+pub fn wait_direct_idle(state_dir: &Path, tenant: &str) -> Result<()> {
+    let _lock = DirLock::acquire(state_dir, tenant)?;
+    Ok(())
 }
 
 pub fn enqueue(state_dir: &Path, tenant: &str, body: &str) -> Result<String> {
@@ -343,5 +389,43 @@ mod tests {
         set_hold(dir.path(), "acme", false).unwrap();
         assert!(!is_held(dir.path(), "acme"));
         assert!(is_held(dir.path(), "beta"));
+    }
+
+    #[test]
+    fn refresh_waits_for_in_flight_direct_write_before_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let store = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let started = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let writer_store = store.clone();
+        let writer_path = path.clone();
+        let writer_started = started.clone();
+        let writer = std::thread::spawn(move || {
+            let guard = admit_write(&writer_path, "beta")
+                .unwrap()
+                .expect("direct write before hold");
+            writer_started.wait();
+            std::thread::sleep(Duration::from_millis(80));
+            writer_store.lock().unwrap().push("load-beta-709".into());
+            drop(guard);
+        });
+        started.wait();
+        set_hold(&path, "beta", true).unwrap();
+        wait_direct_idle(&path, "beta").unwrap();
+        let exported = store.lock().unwrap().clone();
+        writer.join().unwrap();
+        assert_eq!(exported, vec!["load-beta-709".to_string()]);
+        assert!(admit_write(&path, "beta").unwrap().is_none());
+        enqueue(&path, "beta", "after-hold").unwrap();
+        set_hold(&path, "beta", false).unwrap();
+    }
+
+    #[test]
+    fn held_admit_does_not_take_a_direct_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        set_hold(dir.path(), "acme", true).unwrap();
+        assert!(admit_write(dir.path(), "acme").unwrap().is_none());
+        set_hold(dir.path(), "acme", false).unwrap();
+        assert!(admit_write(dir.path(), "acme").unwrap().is_some());
     }
 }

@@ -522,7 +522,8 @@ async fn down(cli: &Cli, list_only: bool) -> Result<()> {
 
 async fn tenant_ingest(cli: &Cli, name: &str, file: &std::path::Path) -> Result<()> {
     let name = validate_tenant_name(name)?;
-    if hold::is_held(&cli.state_dir, &name) {
+    let direct = hold::admit_write(&cli.state_dir, &name)?;
+    if direct.is_none() {
         let jsonl = std::fs::read(file).with_context(|| format!("read {}", file.display()))?;
         let id = hold::enqueue(&cli.state_dir, &name, &String::from_utf8_lossy(&jsonl))?;
         let done = hold::wait_done(
@@ -541,6 +542,7 @@ async fn tenant_ingest(cli: &Cli, name: &str, file: &std::path::Path) -> Result<
     let mut state = GenerationState::load(&cli.state_dir)?;
     let cluster = connect_live().await?;
     ensure_awake(cluster.as_ref(), &mut state, &name).await?;
+    state = GenerationState::load(&cli.state_dir)?;
     let record = state
         .tenants
         .get(&name)
@@ -554,6 +556,7 @@ async fn tenant_ingest(cli: &Cli, name: &str, file: &std::path::Path) -> Result<
         cli.warm_health_secs,
     )
     .await?;
+    drop(direct);
     if let Some(live) = state.tenants.get_mut(&name) {
         live.private_docs = export.count;
     }

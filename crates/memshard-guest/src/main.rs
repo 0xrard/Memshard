@@ -5,6 +5,7 @@
 
 mod dataset;
 mod index;
+mod mem_report;
 mod private;
 mod probe;
 mod serve;
@@ -125,8 +126,15 @@ enum Command {
     TouchMem {
         #[arg(long, default_value_t = 64 * 1024 * 1024)]
         bytes: u64,
-        #[arg(long, default_value_t = 8000)]
+        #[arg(long, default_value_t = 15000)]
         hold_ms: u64,
+    },
+    /// Print serve/helper RSS, page cache, and /tmp usage.
+    MemReport {
+        #[arg(long)]
+        pid: Option<u32>,
+        #[arg(long, default_value = private::DEFAULT_JSONL)]
+        private_jsonl: PathBuf,
     },
 }
 
@@ -233,6 +241,11 @@ fn main() -> Result<()> {
             println!("{pid}");
             Ok(())
         }
+        Command::MemReport { pid, private_jsonl } => {
+            let report = mem_report::capture(pid, &private_jsonl)?;
+            println!("{}", serde_json::to_string(&report)?);
+            Ok(())
+        }
     }
 }
 
@@ -252,11 +265,13 @@ fn touch_mem(bytes: u64, hold_ms: u64) -> Result<()> {
     println!(
         "{}",
         serde_json::json!({
+            "ready": true,
             "bytes": bytes,
             "rss_kb": rollup.rss_kb,
             "private_dirty_kb": rollup.private_dirty_kb,
         })
     );
+    let _ = std::io::Write::flush(&mut std::io::stdout());
     std::thread::sleep(std::time::Duration::from_millis(hold_ms));
     drop(buf);
     private::release_heap();

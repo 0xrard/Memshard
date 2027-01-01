@@ -130,6 +130,7 @@ pub async fn refresh_generation_inner(cli: &Cli, dataset_gib: f64, drain_secs: u
             .cloned()
             .with_context(|| format!("missing tenant {name}"))?;
         let mut hold_guard = hold::HoldGuard::acquire(&cli.state_dir, &name)?;
+        hold::wait_direct_idle(&cli.state_dir, &name)?;
         match rebase_tenant(
             cluster.as_ref(),
             cli,
@@ -309,6 +310,11 @@ mod tests {
         assert!(switch < replay);
         assert!(src.contains("export_private"));
         assert!(src.contains("HoldGuard::acquire"));
+        assert!(src.contains("wait_direct_idle"));
+        let hold = src.find("HoldGuard::acquire").unwrap();
+        let idle = src.find("wait_direct_idle").unwrap();
+        let export = src.find("export_private").unwrap();
+        assert!(hold < idle && idle < export);
         assert!(src.contains("hold_guard.release"));
         assert!(src.contains("drain_held"));
         let hold_src = include_str!("hold.rs");

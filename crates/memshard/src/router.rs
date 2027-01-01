@@ -328,22 +328,70 @@ async fn route_inner(
             return Err(AuthFail(err).into());
         }
     }
-    if query.starts_with("docs") && hold::is_held(state_dir, &tenant) {
+    if query.starts_with("docs") {
         if req.method != "POST" {
             bail!("not found");
         }
-        let id = hold::enqueue(state_dir, &tenant, &req.body)?;
-        let done = hold::wait_done(
-            state_dir,
-            &tenant,
-            id.as_str(),
-            Duration::from_secs(hold::HOLD_SECS),
-        )
-        .await?;
-        if let Some(err) = done.error {
-            bail!("held ingest failed: {err}");
+        match hold::admit_write(state_dir, &tenant)? {
+            None => {
+                let id = hold::enqueue(state_dir, &tenant, &req.body)?;
+                let done = hold::wait_done(
+                    state_dir,
+                    &tenant,
+                    id.as_str(),
+                    Duration::from_secs(hold::HOLD_SECS),
+                )
+                .await?;
+                if let Some(err) = done.error {
+                    bail!("held ingest failed: {err}");
+                }
+                return Ok("{\"ok\":true,\"held\":true}".into());
+            }
+            Some(direct) => {
+                ensure_awake(cluster, &mut state, &tenant).await?;
+                if state
+                    .tenants
+                    .get(&tenant)
+                    .map(|t| !t.hibernated)
+                    .unwrap_or(false)
+                {
+                    let mut hibernated = BTreeMap::new();
+                    hibernated.insert(tenant.clone(), false);
+                    let last = shared.last_query.lock().await.clone();
+                    let _ = GenerationState::merge_runtime_fields(state_dir, &hibernated, &last);
+                }
+                // Re-read the live machine after wake and after any refresh switch.
+                state = GenerationState::load(state_dir)?;
+                let record = state
+                    .tenants
+                    .get(&tenant)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("unknown tenant {tenant}"))?;
+                bump_inflight(state_dir, shared, &record.machine_id, 1).await?;
+                let result = overlay::ingest_bytes(
+                    cluster,
+                    &record.machine_id,
+                    req.body.as_bytes(),
+                    &state.run_id,
+                    shared.warm_health_secs,
+                )
+                .await;
+                let _ = bump_inflight(state_dir, shared, &record.machine_id, -1).await;
+                drop(direct);
+                let export = result?;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                shared.last_query.lock().await.insert(tenant, now);
+                return Ok(serde_json::json!({
+                    "ok": true,
+                    "count": export.count,
+                    "checksum": export.checksum
+                })
+                .to_string());
+            }
         }
-        return Ok("{\"ok\":true,\"held\":true}".into());
     }
     if query.starts_with("health") {
         let record = state
@@ -531,16 +579,22 @@ mod tests {
     #[test]
     fn hold_is_checked_before_inflight_and_health_does_not_wake() {
         let src = include_str!("router.rs");
-        let held = src.find("hold::is_held").unwrap();
+        let held = src.find("hold::admit_write").unwrap();
         let bump = src
             .find("bump_inflight(state_dir, shared, &record.machine_id, 1)")
             .unwrap();
         assert!(held < bump);
-        let health = src.find("if query.starts_with(\"health\")").unwrap();
-        let wake = src
+        assert!(src.contains("GenerationState::load(state_dir)"));
+        let health = src
+            .find("if query.starts_with(\"health\") {\n        let record")
+            .unwrap();
+        let health_return = src[health..]
+            .find("return Ok(\"{\\\"ok\\\":true}\".into())")
+            .unwrap();
+        let query_wake = src[health..]
             .find("ensure_awake(cluster, &mut state, &tenant)")
             .unwrap();
-        assert!(health < wake);
+        assert!(health_return < query_wake);
         assert!(src.contains(r#"hibernated\":true"#));
     }
 }

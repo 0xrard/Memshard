@@ -50,7 +50,7 @@ pub fn ingest_temp_path() -> String {
         .unwrap_or_default()
         .as_nanos();
     format!(
-        "/tmp/memshard-ingest-{}-{seq}-{nonce}.jsonl",
+        "/var/lib/memshard/ingest-{}-{seq}-{nonce}.jsonl",
         std::process::id()
     )
 }
@@ -312,10 +312,10 @@ mod tests {
         let a = ingest_temp_path();
         let b = ingest_temp_path();
         assert_ne!(a, b);
-        assert!(a.starts_with("/tmp/memshard-ingest-"));
+        assert!(a.starts_with("/var/lib/memshard/ingest-"));
         assert!(a.ends_with(".jsonl"));
         let parts: Vec<_> = a
-            .trim_start_matches("/tmp/memshard-ingest-")
+            .trim_start_matches("/var/lib/memshard/ingest-")
             .trim_end_matches(".jsonl")
             .split('-')
             .collect();

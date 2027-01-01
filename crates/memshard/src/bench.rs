@@ -285,16 +285,26 @@ async fn private_phase(
                     "--bytes",
                     &touch_bytes.to_string(),
                     "--hold-ms",
-                    "8000",
+                    "15000",
                 ],
                 false,
-                20,
+                25,
                 &touch_run,
             )
             .await
     });
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let host_during_touch = measure::sum_used(&cluster.nodes().await?);
+    let mut host_during_touch = host_before_touch;
+    let sample_until = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < sample_until {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let now = measure::sum_used(&cluster.nodes().await?);
+        if now > host_during_touch {
+            host_during_touch = now;
+        }
+        if touch_task.is_finished() {
+            break;
+        }
+    }
     let (touch_code, touch_out) = touch_task.await.context("touch-mem task")??;
     if touch_code != 0 {
         bail!("touch-mem failed: {touch_out}");
@@ -309,30 +319,93 @@ async fn private_phase(
     let host_touch_delta = host_during_touch.saturating_sub(host_before_touch);
 
     let before_host = measure::sum_used(&cluster.nodes().await?);
+    print_guest_mem(
+        cluster.as_ref(),
+        &probe.machine_id,
+        &state.run_id,
+        "before ingest",
+    )
+    .await;
     let mut tokens = std::collections::BTreeMap::new();
     let started = Instant::now();
     let mut ingested_bytes = 0_u64;
+    let mut first_chunk_reported = false;
     for tenant in state.tenants.values_mut() {
         let secret = format!("privsecret{}", tenant.name);
         let (jsonl, _) = overlay::synthetic_private_jsonl(&tenant.name, &secret, bytes);
         ingested_bytes = ingested_bytes.saturating_add(jsonl.len() as u64);
-        let export = overlay::ingest_bytes(
-            cluster.as_ref(),
-            &tenant.machine_id,
-            jsonl.as_bytes(),
-            &state.run_id,
-            cli.warm_health_secs,
-        )
-        .await?;
-        tenant.private_docs = export.count;
+        if !first_chunk_reported {
+            let chunks = overlay::chunk_jsonl(jsonl.as_bytes(), overlay::INGEST_BATCH_BYTES);
+            if let Some(first) = chunks.first() {
+                overlay::ingest_bytes(
+                    cluster.as_ref(),
+                    &tenant.machine_id,
+                    first,
+                    &state.run_id,
+                    cli.warm_health_secs,
+                )
+                .await?;
+                print_guest_mem(
+                    cluster.as_ref(),
+                    &tenant.machine_id,
+                    &state.run_id,
+                    "after first chunk",
+                )
+                .await;
+            }
+            if chunks.len() > 1 {
+                let rest: Vec<u8> = chunks.into_iter().skip(1).flatten().collect();
+                overlay::ingest_bytes(
+                    cluster.as_ref(),
+                    &tenant.machine_id,
+                    &rest,
+                    &state.run_id,
+                    cli.warm_health_secs,
+                )
+                .await?;
+            }
+            first_chunk_reported = true;
+            let export = overlay::export_private(
+                cluster.as_ref(),
+                &tenant.machine_id,
+                &state.run_id,
+                cli.warm_health_secs,
+            )
+            .await?;
+            tenant.private_docs = export.count;
+        } else {
+            let export = overlay::ingest_bytes(
+                cluster.as_ref(),
+                &tenant.machine_id,
+                jsonl.as_bytes(),
+                &state.run_id,
+                cli.warm_health_secs,
+            )
+            .await?;
+            tenant.private_docs = export.count;
+        }
         let plaintext = token::mint()?;
         tenant.token_hash = token::hash_token(&plaintext);
         tokens.insert(tenant.name.clone(), (plaintext, secret));
     }
     state.save(&cli.state_dir)?;
+    print_guest_mem(
+        cluster.as_ref(),
+        &probe.machine_id,
+        &state.run_id,
+        "after all chunks",
+    )
+    .await;
     let ingest_ms = started.elapsed().as_millis().max(1) as u64;
     let ingest_bps = ingested_bytes.saturating_mul(1000) / ingest_ms;
     let (after_host, settled) = measure::short_settle(cluster.as_ref()).await?;
+    print_guest_mem(
+        cluster.as_ref(),
+        &probe.machine_id,
+        &state.run_id,
+        "after settle",
+    )
+    .await;
     let host_growth = after_host.saturating_sub(before_host);
     let tenants_n = state.tenants.len().max(1) as u64;
     let per_tenant_private = ingested_bytes / tenants_n;
@@ -421,6 +494,23 @@ async fn private_phase(
         bail!("private bench isolation failed");
     }
     Ok(())
+}
+
+async fn print_guest_mem(cluster: &dyn ClusterApi, machine: &str, run_id: &str, label: &str) {
+    match cluster
+        .exec(
+            machine,
+            &[memshard_killtest::config::GUEST_BIN_IN_GUEST, "mem-report"],
+            false,
+            15,
+            run_id,
+        )
+        .await
+    {
+        Ok((0, out)) => println!("  guest mem {label}: {}", out.trim()),
+        Ok((code, out)) => println!("  guest mem {label}: exit {code} {out}"),
+        Err(err) => println!("  guest mem {label}: {err}"),
+    }
 }
 
 fn spawn_auth_router(cli: &Cli, listen: &str) -> Result<std::process::Child> {
