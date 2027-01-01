@@ -6,6 +6,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Mutex;
 
 use anyhow::{bail, Context, Result};
@@ -54,10 +55,16 @@ pub struct Overlay {
     index: Index,
     reader: IndexReader,
     write_lock: Mutex<()>,
+    ingest_trim: bool,
 }
 
 impl Overlay {
+    #[cfg(test)]
     pub fn open(jsonl: &Path) -> Result<Self> {
+        Self::open_with_trim(jsonl, true)
+    }
+
+    pub fn open_with_trim(jsonl: &Path, ingest_trim: bool) -> Result<Self> {
         if let Some(parent) = jsonl.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("create {}", parent.display()))?;
@@ -89,6 +96,7 @@ impl Overlay {
             index,
             reader,
             write_lock: Mutex::new(()),
+            ingest_trim,
         };
         overlay.replay_jsonl()?;
         overlay.drop_file_cache();
@@ -185,6 +193,9 @@ impl Overlay {
         self.reader.reload().context("reload private reader")?;
         self.drop_file_cache();
         release_heap();
+        if self.ingest_trim {
+            trim_after_ingest(&self.jsonl, &self.index_dir);
+        }
         Ok(())
     }
 
@@ -299,6 +310,71 @@ fn drop_cache_dir(dir: &Path) {
             drop_cache(&path);
         }
     }
+}
+
+/// After a private ingest commit: sync, drop this guest's page cache, fstrim.
+/// `drop_caches` and `fstrim` run only for `/var/lib/memshard` inside the guest.
+pub fn trim_after_ingest(jsonl: &Path, index_dir: &Path) {
+    let _ = Command::new("sync").status();
+    drop_cache(jsonl);
+    drop_cache_dir(index_dir);
+    if !guest_private_path(jsonl) {
+        return;
+    }
+    drop_guest_page_cache_if_root();
+    fstrim_private_mount(jsonl);
+}
+
+fn guest_private_path(path: &Path) -> bool {
+    path.starts_with("/var/lib/memshard")
+}
+
+fn drop_guest_page_cache_if_root() {
+    #[cfg(target_os = "linux")]
+    {
+        extern "C" {
+            fn geteuid() -> u32;
+        }
+        if unsafe { geteuid() } != 0 {
+            return;
+        }
+        let _ = std::fs::write("/proc/sys/vm/drop_caches", "1\n");
+    }
+}
+
+fn fstrim_private_mount(path: &Path) {
+    let Ok(mounts) = std::fs::read_to_string("/proc/mounts") else {
+        return;
+    };
+    let Some(mount) = longest_mount(path, &mounts) else {
+        return;
+    };
+    let _ = Command::new("fstrim").arg(&mount).status();
+}
+
+/// Longest mount point that contains `path`, from `/proc/mounts` text.
+pub fn longest_mount(path: &Path, mounts: &str) -> Option<String> {
+    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let mut best: Option<String> = None;
+    for line in mounts.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(_dev) = parts.next() else {
+            continue;
+        };
+        let Some(mnt) = parts.next() else {
+            continue;
+        };
+        let mnt_path = Path::new(mnt);
+        if canon.starts_with(mnt_path)
+            && best
+                .as_ref()
+                .map(|current| mnt.len() > current.len())
+                .unwrap_or(true)
+        {
+            best = Some(mnt.to_owned());
+        }
+    }
+    best
 }
 
 /// Make glibc return free heap pages promptly. The guest binary is started
@@ -530,5 +606,41 @@ mod tests {
         assert!(!export.jsonl.contains("partial-token"));
         assert!(overlay.search("partial-token", 5).unwrap().is_empty());
         assert_eq!(overlay.search("keep-me", 5).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn ingest_trim_runs_after_commit_and_can_be_disabled() {
+        let src = include_str!("private.rs");
+        let commit = src.find("fn commit_batch").unwrap();
+        let trim = src.find("trim_after_ingest").unwrap();
+        assert!(commit < trim);
+        assert!(src.contains("drop_caches"));
+        assert!(src.contains("fstrim"));
+        assert!(src.contains("posix_fadvise"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private.jsonl");
+        let overlay = Overlay::open_with_trim(&path, false).unwrap();
+        overlay
+            .ingest_jsonl("{\"id\":1,\"tenant\":0,\"title\":\"one\",\"body\":\"trim-off\"}\n")
+            .unwrap();
+        assert_eq!(overlay.search("trim-off", 5).unwrap().len(), 1);
+        let overlay_on = Overlay::open_with_trim(&dir.path().join("on.jsonl"), true).unwrap();
+        overlay_on
+            .ingest_jsonl("{\"id\":2,\"tenant\":0,\"title\":\"two\",\"body\":\"trim-on\"}\n")
+            .unwrap();
+        assert_eq!(overlay_on.search("trim-on", 5).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn longest_mount_picks_the_private_data_mount() {
+        let mounts = "rootfs / rootfs rw 0 0\n/dev/vda /var/lib/memshard ext4 rw 0 0\n";
+        assert_eq!(
+            longest_mount(Path::new("/var/lib/memshard/private.jsonl"), mounts).as_deref(),
+            Some("/var/lib/memshard")
+        );
+        assert_eq!(
+            longest_mount(Path::new("/tmp/other"), mounts).as_deref(),
+            Some("/")
+        );
     }
 }

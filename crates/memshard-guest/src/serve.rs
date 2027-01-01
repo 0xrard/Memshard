@@ -14,7 +14,13 @@ use crate::private::{self, Overlay};
 
 const MAX_BODY: usize = 8 * 1024 * 1024;
 
-pub fn serve_with_private(dir: &Path, listen: &str, ram: bool, jsonl: &Path) -> Result<()> {
+pub fn serve_with_private(
+    dir: &Path,
+    listen: &str,
+    ram: bool,
+    jsonl: &Path,
+    ingest_trim: bool,
+) -> Result<()> {
     private::configure_allocator();
     let index = if ram {
         index::load_into_ram(dir)?
@@ -25,7 +31,7 @@ pub fn serve_with_private(dir: &Path, listen: &str, ram: bool, jsonl: &Path) -> 
     // rebuild Tantivy state on every request.
     let reader = index::open_reader(&index)?;
     let _ = index::search_with(&reader, &index, "alpha", 10)?;
-    let overlay = Overlay::open(jsonl)?;
+    let overlay = Overlay::open_with_trim(jsonl, ingest_trim)?;
     let index = Arc::new(index);
     let reader = Arc::new(reader);
     let overlay = Arc::new(overlay);

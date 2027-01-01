@@ -137,6 +137,16 @@ pub async fn prepare_index(
     Ok(())
 }
 
+static INGEST_TRIM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_ingest_trim(enabled: bool) {
+    INGEST_TRIM.store(enabled, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn ingest_trim_enabled() -> bool {
+    INGEST_TRIM.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 pub async fn start_server(cluster: &dyn ClusterApi, machine: &str, run_id: &str) -> Result<()> {
     start_server_from(cluster, machine, &format!("{GUEST_DATA_DIR}/index"), run_id).await
 }
@@ -149,6 +159,11 @@ pub async fn start_server_from(
 ) -> Result<()> {
     wait_guest_ready(cluster, machine, run_id).await?;
     let listen = format!("127.0.0.1:{QUERY_PORT}");
+    let trim = if ingest_trim_enabled() {
+        "--ingest-trim=true"
+    } else {
+        "--ingest-trim=false"
+    };
     let (code, out) = cluster
         .exec(
             machine,
@@ -160,6 +175,7 @@ pub async fn start_server_from(
                 "--listen",
                 &listen,
                 "--ram",
+                trim,
             ],
             true,
             0,

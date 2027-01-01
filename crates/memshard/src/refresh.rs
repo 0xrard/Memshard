@@ -65,9 +65,6 @@ pub async fn refresh_generation(cli: &Cli, dataset_gib: f64) -> Result<()> {
         ),
         _ => (3, false, 20, true, None),
     };
-    if under_load && canary.is_some() {
-        bail!("--canary and --under-load cannot be combined");
-    }
     if under_load {
         return crate::under_load::refresh_under_load(cli, dataset_gib, drain_secs, load_secs)
             .await;
@@ -132,6 +129,21 @@ pub async fn refresh_generation_inner(cli: &Cli, dataset_gib: f64, drain_secs: u
         Command::Upgrade { .. } => "upgrade",
         _ => "refresh",
     };
+    let canary = match &cli.command {
+        Command::Refresh {
+            canary,
+            canary_secs,
+            canary_max_p99_ratio,
+            canary_fail_inject,
+            ..
+        } => canary.as_ref().map(|tenant| CanarySpec {
+            tenant: tenant.clone(),
+            secs: *canary_secs,
+            max_p99_ratio: *canary_max_p99_ratio,
+            fail_inject: *canary_fail_inject,
+        }),
+        _ => None,
+    };
     rollout(
         cli,
         RolloutSpec {
@@ -139,7 +151,7 @@ pub async fn refresh_generation_inner(cli: &Cli, dataset_gib: f64, drain_secs: u
             drain_secs,
             keep_previous,
             kind,
-            canary: None,
+            canary,
         },
         None,
     )
@@ -207,7 +219,14 @@ pub async fn rollout(cli: &Cli, spec: RolloutSpec, guest_bytes: Option<Vec<u8>>)
         }
     }
 
-    retain_previous(cluster.as_ref(), &old, &mut live, spec.keep_previous, &run_id).await?;
+    retain_previous(
+        cluster.as_ref(),
+        &old,
+        &mut live,
+        spec.keep_previous,
+        &run_id,
+    )
+    .await?;
     live.save(&cli.state_dir)?;
     println!(
         "{} complete: generation {next_gen} in {} ms; previous point {} {}",
@@ -379,7 +398,17 @@ async fn canary_rollout(
             "canary abort: errors={} p99_ratio_limit={:.2}; moving {name} back and keeping generation {}",
             probe.canary_errors, canary.max_p99_ratio, old.generation
         );
-        move_canary_back(cluster, cli, old, live, &name, &old_canary, drain_secs, run_id).await?;
+        move_canary_back(
+            cluster,
+            cli,
+            old,
+            live,
+            &name,
+            &old_canary,
+            drain_secs,
+            run_id,
+        )
+        .await?;
         // Drop the unused new Point. Other tenants never left the old generation.
         cluster.remove_point(&live.point_id, run_id).await?;
         if let Some(disk) = &live.index_disk_id {
@@ -540,7 +569,10 @@ async fn move_canary_back(
         Ok(record) => {
             live.tenants.insert(name.to_owned(), record.clone());
             live.save(&cli.state_dir)?;
-            println!("routing for {name} switched back to generation {}", old.generation);
+            println!(
+                "routing for {name} switched back to generation {}",
+                old.generation
+            );
             replay_held(cluster, cli, run_id, name, &record.machine_id).await?;
             hold_guard.release()?;
             drain_held(cluster, cli, run_id, name, &record.machine_id).await?;
@@ -770,7 +802,10 @@ pub async fn replay_held(
     Ok(())
 }
 
-pub fn previous_as_state(current: &GenerationState, previous: &PreviousGeneration) -> GenerationState {
+pub fn previous_as_state(
+    current: &GenerationState,
+    previous: &PreviousGeneration,
+) -> GenerationState {
     let mut state = current.clone();
     state.generation = previous.generation;
     state.point_id = previous.point_id.clone();
@@ -818,6 +853,14 @@ mod tests {
         assert!(src.contains("keep_previous"));
         assert!(src.contains("canary abort"));
         assert!(src.contains("canary-fail"));
+        let inner = src.find("pub async fn refresh_generation_inner").unwrap();
+        assert!(src[inner..].contains("canary.as_ref().map"));
+        let under = include_str!("under_load.rs");
+        assert!(under.contains("refresh_generation_inner"));
+        let gen = src.find("pub async fn refresh_generation(").unwrap();
+        let under_call = src[gen..].find("refresh_under_load").unwrap();
+        let rollout_call = src[gen..].find("rollout(").unwrap();
+        assert!(under_call < rollout_call);
     }
 
     #[test]

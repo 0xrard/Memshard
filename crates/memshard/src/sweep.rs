@@ -17,15 +17,33 @@ use crate::measure;
 use crate::ops::start_tenant;
 use crate::state::GenerationState;
 
+const GIB: u64 = 1024 * 1024 * 1024;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SweepRow {
     pub tenants: u16,
     pub host_memory_in_use: u64,
+    pub baseline_bytes: u64,
+    pub net_bytes: u64,
+    pub one_loaded_vm_bytes: u64,
     pub ratio_vs_one_loaded_vm: f64,
+    pub nominal_promised_bytes: u64,
+    pub memory_sample_count: u32,
+    pub memory_sample_min: u64,
+    pub memory_sample_max: u64,
     pub first_query_max_ms: u64,
     pub p50_us: u64,
     pub p99_us: u64,
     pub errors: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SweepReport {
+    pub max_tenants_reached: u16,
+    pub refusal_reason: Option<String>,
+    pub baseline_bytes: u64,
+    pub one_loaded_vm_bytes: u64,
+    pub rows: Vec<SweepRow>,
 }
 
 pub fn parse_sweep(raw: &str) -> Result<Vec<u16>> {
@@ -60,6 +78,20 @@ pub fn is_capacity_error(msg: &str) -> bool {
         || lower.contains("no space")
         || lower.contains("quota")
         || lower.contains("limit")
+        || lower.contains("no worker has room")
+        || lower.contains("lacks memory")
+}
+
+pub fn net_and_ratio(host: u64, baseline: u64, loaded_vm: u64) -> (u64, f64) {
+    let net = host.saturating_sub(baseline);
+    let ratio = net as f64 / loaded_vm.max(1) as f64;
+    (net, ratio)
+}
+
+pub fn nominal_promised_bytes(tenants: u16, memory_gib: u64) -> u64 {
+    u64::from(tenants)
+        .saturating_mul(memory_gib)
+        .saturating_mul(GIB)
 }
 
 pub async fn run(cli: &Cli) -> Result<()> {
@@ -119,6 +151,52 @@ async fn run_inner(
     counts: &[u16],
     sweep_out: &std::path::Path,
 ) -> Result<()> {
+    let mut report = SweepReport {
+        max_tenants_reached: 0,
+        refusal_reason: None,
+        baseline_bytes: 0,
+        one_loaded_vm_bytes: 0,
+        rows: Vec::new(),
+    };
+    let outcome = collect_sweep(
+        cluster,
+        cli,
+        run_id,
+        dataset_gib,
+        memory_gib,
+        load_secs,
+        counts,
+        &mut report,
+    )
+    .await;
+    let write = write_results(sweep_out, &report);
+    match (outcome, write) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(err), Ok(())) => Err(err),
+        (Ok(()), Err(err)) => Err(err),
+        (Err(err), Err(write_err)) => {
+            Err(err.context(format!("also failed to write sweep results: {write_err}")))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn collect_sweep(
+    cluster: Arc<LiveCluster>,
+    cli: &Cli,
+    run_id: &str,
+    dataset_gib: f64,
+    memory_gib: u64,
+    load_secs: u64,
+    counts: &[u16],
+    report: &mut SweepReport,
+) -> Result<()> {
+    // Baseline is worker memory_in_use before the loaded VM exists.
+    // Bench samples the same virtax nodes() API; host /proc/meminfo is omitted.
+    let baseline = sample_host(cluster.as_ref(), "baseline-before-loaded-vm").await?;
+    report.baseline_bytes = baseline;
+    println!("sweep baseline before loaded VM: memory_in_use {baseline}");
+
     let mut build_cli = cli.clone();
     build_cli.run_id = Some(run_id.to_owned());
     build_cli.command = Command::Index {
@@ -136,35 +214,27 @@ async fn run_inner(
     } else {
         state.loaded_rss_kb.saturating_mul(1024).max(1)
     };
-    let (settled, _) = measure::settle_used(cluster.as_ref()).await?;
-    let mut rows = Vec::new();
-    let mut stopped = None;
+    report.one_loaded_vm_bytes = loaded_vm;
     let max = *counts.iter().max().unwrap_or(&2);
     let mut first_query_max = 0_u64;
     for n in 1..=max {
         let name = format!("t{}", n - 1);
-        if let Err(err) =
-            measure::require_capacity(cluster.as_ref(), state.memory_gib, &format!("tenant {name}"))
-                .await
-        {
-            let msg = err.to_string();
-            if is_capacity_error(&msg) {
-                stopped = Some(format!(
-                    "sweep stopped: virtax refused capacity at {n} tenants: {msg}"
-                ));
-                break;
-            }
-            return Err(err);
-        }
-        match start_tenant(
+        if let Err(err) = measure::require_capacity(
             cluster.as_ref(),
-            &state,
-            &name,
-            &name,
-            cli.warm_health_secs,
+            state.memory_gib,
+            &format!("tenant {name}"),
         )
         .await
         {
+            let msg = err.to_string();
+            if is_capacity_error(&msg) {
+                record_capacity_stop(report, n, &msg);
+                break;
+            }
+            state.save(&cli.state_dir)?;
+            return Err(err);
+        }
+        match start_tenant(cluster.as_ref(), &state, &name, &name, cli.warm_health_secs).await {
             Ok(record) => {
                 let q0 = Instant::now();
                 guest::query_once(
@@ -178,15 +248,15 @@ async fn run_inner(
                 .await?;
                 first_query_max = first_query_max.max(q0.elapsed().as_millis() as u64);
                 state.tenants.insert(name, record);
+                report.max_tenants_reached = n;
             }
             Err(err) => {
                 let msg = err.to_string();
                 if is_capacity_error(&msg) {
-                    stopped = Some(format!(
-                        "sweep stopped: virtax refused capacity at {n} tenants: {msg}"
-                    ));
+                    record_capacity_stop(report, n, &msg);
                     break;
                 }
+                state.save(&cli.state_dir)?;
                 return Err(err);
             }
         }
@@ -196,43 +266,72 @@ async fn run_inner(
                 &state,
                 n,
                 load_secs.max(1),
-                settled,
+                baseline,
                 loaded_vm,
+                memory_gib,
                 first_query_max,
             )
             .await?;
             println!(
-                "sweep tenants={} host_memory_in_use={} ratio={:.3} first_query_max={} p50={} p99={} errors={}",
+                "sweep tenants={} host_memory_in_use={} baseline={} net={} ratio={:.3} nominal={} samples={} min={} max={} first_query_max={} p50={} p99={} errors={}",
                 row.tenants,
                 row.host_memory_in_use,
+                row.baseline_bytes,
+                row.net_bytes,
                 row.ratio_vs_one_loaded_vm,
+                row.nominal_promised_bytes,
+                row.memory_sample_count,
+                row.memory_sample_min,
+                row.memory_sample_max,
                 row.first_query_max_ms,
                 row.p50_us,
                 row.p99_us,
                 row.errors
             );
-            rows.push(row);
+            report.rows.push(row);
         }
     }
     state.save(&cli.state_dir)?;
-    write_results(sweep_out, &rows)?;
-    if let Some(msg) = stopped {
+    if let Some(msg) = &report.refusal_reason {
         println!("{msg}");
-        if rows.is_empty() {
-            bail!("{msg}");
-        }
-        return Ok(());
     }
     Ok(())
 }
 
+fn record_capacity_stop(report: &mut SweepReport, attempted: u16, msg: &str) {
+    let reached = attempted.saturating_sub(1);
+    report.max_tenants_reached = report.max_tenants_reached.max(reached);
+    let text = format!(
+        "sweep stopped: virtax refused capacity at {attempted} tenants after reaching {}: {msg}",
+        report.max_tenants_reached
+    );
+    report.refusal_reason = Some(text);
+}
+
+async fn sample_host(cluster: &dyn ClusterApi, label: &str) -> Result<u64> {
+    let nodes = cluster.nodes().await?;
+    let used = measure::sum_used(&nodes);
+    for node in nodes.iter().filter(|n| n.kind == "worker") {
+        println!(
+            "sweep sample {label}: worker {} memory_in_use={:?} memory_given={:?} memory_total={:?}",
+            node.name, node.memory_in_use, node.memory_given, node.memory_total
+        );
+    }
+    if measure::sample_used(&nodes).is_none() {
+        println!("sweep sample {label}: worker memory_in_use missing");
+    }
+    Ok(used)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn measure_point(
     cluster: Arc<LiveCluster>,
     state: &GenerationState,
     tenants: u16,
     load_secs: u64,
-    settled: u64,
+    baseline: u64,
     loaded_vm: u64,
+    memory_gib: u64,
     first_query_max_ms: u64,
 ) -> Result<SweepRow> {
     let duration = load_secs.to_string();
@@ -240,7 +339,10 @@ async fn measure_point(
     let mut p50 = 0;
     let mut p99 = 0;
     let mut errors = 0;
-    let mut peak = measure::sum_used(&cluster.nodes().await?);
+    let mut samples = Vec::new();
+    let first = sample_host(cluster.as_ref(), &format!("tenants-{tenants}-start")).await?;
+    samples.push(first);
+    let mut peak = first;
     let mut tasks = tokio::task::JoinSet::new();
     for tenant in state.tenants.values() {
         let cluster = cluster.clone();
@@ -268,7 +370,9 @@ async fn measure_point(
     }
     let started = Instant::now();
     while started.elapsed().as_secs() < load_secs {
-        peak = peak.max(measure::sum_used(&cluster.nodes().await?));
+        let used = sample_host(cluster.as_ref(), &format!("tenants-{tenants}-load")).await?;
+        samples.push(used);
+        peak = peak.max(used);
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
     while let Some(joined) = tasks.join_next().await {
@@ -291,14 +395,35 @@ async fn measure_point(
             _ => errors += 1,
         }
     }
-    peak = peak.max(measure::sum_used(&cluster.nodes().await?));
+    let after = sample_host(cluster.as_ref(), &format!("tenants-{tenants}-after")).await?;
+    samples.push(after);
+    peak = peak.max(after);
+    let sample_min = samples.iter().copied().min().unwrap_or(0);
+    let sample_max = samples.iter().copied().max().unwrap_or(0);
+    if sample_min == sample_max {
+        println!(
+            "sweep tenants={tenants}: virtax reported identical memory_in_use {sample_min} on {} fresh nodes() calls",
+            samples.len()
+        );
+    } else {
+        println!(
+            "sweep tenants={tenants}: memory_in_use moved from {sample_min} to {sample_max} across {} fresh nodes() calls",
+            samples.len()
+        );
+    }
     let host = peak;
-    let used = host.saturating_sub(settled).max(host);
-    let ratio = used as f64 / loaded_vm.max(1) as f64;
+    let (net, ratio) = net_and_ratio(host, baseline, loaded_vm);
     Ok(SweepRow {
         tenants,
         host_memory_in_use: host,
+        baseline_bytes: baseline,
+        net_bytes: net,
+        one_loaded_vm_bytes: loaded_vm,
         ratio_vs_one_loaded_vm: ratio,
+        nominal_promised_bytes: nominal_promised_bytes(tenants, memory_gib),
+        memory_sample_count: samples.len() as u32,
+        memory_sample_min: sample_min,
+        memory_sample_max: sample_max,
         first_query_max_ms,
         p50_us: p50,
         p99_us: p99,
@@ -306,23 +431,30 @@ async fn measure_point(
     })
 }
 
-pub fn write_results(json_path: &std::path::Path, rows: &[SweepRow]) -> Result<()> {
+pub fn write_results(json_path: &std::path::Path, report: &SweepReport) -> Result<()> {
     if let Some(parent) = json_path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
     }
-    fs::write(json_path, serde_json::to_vec_pretty(rows)?)?;
+    fs::write(json_path, serde_json::to_vec_pretty(report)?)?;
     let csv_path = json_path.with_extension("csv");
     let mut csv = String::from(
-        "tenants,host_memory_in_use,ratio_vs_one_loaded_vm,first_query_max_ms,p50_us,p99_us,errors\n",
+        "tenants,host_memory_in_use,baseline_bytes,net_bytes,one_loaded_vm_bytes,ratio_vs_one_loaded_vm,nominal_promised_bytes,memory_sample_count,memory_sample_min,memory_sample_max,first_query_max_ms,p50_us,p99_us,errors\n",
     );
-    for row in rows {
+    for row in &report.rows {
         csv.push_str(&format!(
-            "{},{},{:.6},{},{},{},{}\n",
+            "{},{},{},{},{},{:.6},{},{},{},{},{},{},{},{}\n",
             row.tenants,
             row.host_memory_in_use,
+            row.baseline_bytes,
+            row.net_bytes,
+            row.one_loaded_vm_bytes,
             row.ratio_vs_one_loaded_vm,
+            row.nominal_promised_bytes,
+            row.memory_sample_count,
+            row.memory_sample_min,
+            row.memory_sample_max,
             row.first_query_max_ms,
             row.p50_us,
             row.p99_us,
@@ -330,7 +462,13 @@ pub fn write_results(json_path: &std::path::Path, rows: &[SweepRow]) -> Result<(
         ));
     }
     fs::write(&csv_path, csv)?;
-    println!("wrote {} and {}", json_path.display(), csv_path.display());
+    println!(
+        "wrote {} and {} (max_tenants_reached={} refusal={})",
+        json_path.display(),
+        csv_path.display(),
+        report.max_tenants_reached,
+        report.refusal_reason.as_deref().unwrap_or("-")
+    );
     Ok(())
 }
 
@@ -352,7 +490,25 @@ mod tests {
             "refusing tenant t8: workers have 1 free bytes, need 2"
         ));
         assert!(is_capacity_error("overcommit admission refused"));
+        assert!(is_capacity_error(
+            "no worker has room for the machine (why every worker lacks memory it may still give: worker-a 1 GiB)"
+        ));
+        assert!(is_capacity_error(
+            "worker-a lacks memory with its put-away file: need 2 GiB"
+        ));
+        assert!(is_capacity_error("NO WORKER HAS ROOM for the machine"));
         assert!(!is_capacity_error("query failed: timeout"));
+    }
+
+    #[test]
+    fn ratio_uses_net_over_one_loaded_vm() {
+        let (net, ratio) = net_and_ratio(500, 100, 200);
+        assert_eq!(net, 400);
+        assert!((ratio - 2.0).abs() < f64::EPSILON);
+        let (zero, zero_ratio) = net_and_ratio(50, 100, 200);
+        assert_eq!(zero, 0);
+        assert_eq!(zero_ratio, 0.0);
+        assert_eq!(nominal_promised_bytes(4, 1), 4 * GIB);
     }
 
     #[test]
@@ -361,21 +517,58 @@ mod tests {
         let json = dir.path().join("sweep.json");
         write_results(
             &json,
-            &[SweepRow {
-                tenants: 4,
-                host_memory_in_use: 100,
-                ratio_vs_one_loaded_vm: 1.25,
-                first_query_max_ms: 12,
-                p50_us: 1000,
-                p99_us: 2000,
-                errors: 0,
-            }],
+            &SweepReport {
+                max_tenants_reached: 4,
+                refusal_reason: Some("no worker has room".into()),
+                baseline_bytes: 50,
+                one_loaded_vm_bytes: 80,
+                rows: vec![SweepRow {
+                    tenants: 4,
+                    host_memory_in_use: 150,
+                    baseline_bytes: 50,
+                    net_bytes: 100,
+                    one_loaded_vm_bytes: 80,
+                    ratio_vs_one_loaded_vm: 1.25,
+                    nominal_promised_bytes: 4 * GIB,
+                    memory_sample_count: 3,
+                    memory_sample_min: 140,
+                    memory_sample_max: 150,
+                    first_query_max_ms: 12,
+                    p50_us: 1000,
+                    p99_us: 2000,
+                    errors: 0,
+                }],
+            },
         )
         .unwrap();
         let raw = fs::read_to_string(&json).unwrap();
         assert!(raw.contains("\"tenants\": 4"));
+        assert!(raw.contains("\"max_tenants_reached\": 4"));
+        assert!(raw.contains("\"net_bytes\": 100"));
         let csv = fs::read_to_string(json.with_extension("csv")).unwrap();
-        assert!(csv.contains("tenants,host_memory_in_use"));
-        assert!(csv.contains("4,100,1.250000,12,1000,2000,0"));
+        assert!(csv.contains("tenants,host_memory_in_use,baseline_bytes,net_bytes"));
+        assert!(csv.contains("4,150,50,100,80,1.250000,"));
+    }
+
+    #[test]
+    fn empty_capacity_stop_still_writes_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let json = dir.path().join("sweep.json");
+        write_results(
+            &json,
+            &SweepReport {
+                max_tenants_reached: 0,
+                refusal_reason: Some("lacks memory".into()),
+                baseline_bytes: 10,
+                one_loaded_vm_bytes: 0,
+                rows: vec![],
+            },
+        )
+        .unwrap();
+        let raw = fs::read_to_string(&json).unwrap();
+        assert!(raw.contains("\"rows\": []"));
+        assert!(raw.contains("lacks memory"));
+        let csv = fs::read_to_string(json.with_extension("csv")).unwrap();
+        assert!(csv.starts_with("tenants,host_memory_in_use"));
     }
 }

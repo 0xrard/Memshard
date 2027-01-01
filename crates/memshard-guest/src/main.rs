@@ -58,6 +58,12 @@ enum Command {
         /// Append-only private JSONL on the tenant disk.
         #[arg(long, default_value = private::DEFAULT_JSONL)]
         private_jsonl: PathBuf,
+        /// After each ingest commit, sync, drop caches, and fstrim.
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        ingest_trim: bool,
+        /// Disable ingest trim. Equivalent to `--ingest-trim false`.
+        #[arg(long)]
+        no_ingest_trim: bool,
     },
     /// POST JSONL documents into the local private overlay.
     Ingest {
@@ -162,7 +168,15 @@ fn main() -> Result<()> {
             listen,
             ram,
             private_jsonl,
-        } => serve::serve_with_private(&dir, &listen, ram, &private_jsonl),
+            ingest_trim,
+            no_ingest_trim,
+        } => serve::serve_with_private(
+            &dir,
+            &listen,
+            ram,
+            &private_jsonl,
+            ingest_trim && !no_ingest_trim,
+        ),
         Command::Ingest { addr, file } => {
             let (code, out) = serve::ingest_file(&addr, &file)?;
             println!("{out}");

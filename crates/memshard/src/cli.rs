@@ -32,6 +32,13 @@ pub struct Cli {
     /// Seconds to wait for `/health` on a warm fork or a wake.
     #[arg(long, global = true, default_value_t = 15)]
     pub warm_health_secs: u64,
+    /// After each private ingest commit, sync, drop guest caches, and fstrim.
+    /// Pass `--ingest-trim false` to compare without the extra trim.
+    #[arg(long, global = true, default_value_t = true, action = clap::ArgAction::Set)]
+    pub ingest_trim: bool,
+    /// Disable ingest trim. Equivalent to `--ingest-trim false`.
+    #[arg(long, global = true)]
+    pub no_ingest_trim: bool,
     #[command(subcommand)]
     pub command: Command,
 }

@@ -18,6 +18,7 @@ use crate::state::{validate_tenant_name, GenerationState, TenantRecord};
 use crate::token;
 
 pub async fn dispatch(cli: Cli) -> Result<()> {
+    crate::guest::set_ingest_trim(cli.ingest_trim && !cli.no_ingest_trim);
     match &cli.command {
         Command::Index {
             command: IndexCommand::Build { .. },
@@ -689,9 +690,7 @@ async fn diag_mem(cli: &Cli, tenant: &str, step: &str) -> Result<()> {
         .with_context(|| format!("open {}", path.display()))?;
     writeln!(file, "{}", out.trim())?;
     println!("appended guest snapshot to {}", path.display());
-    println!(
-        "correlate this guest snapshot with host-side per-VM process RSS taken separately"
-    );
+    println!("correlate this guest snapshot with host-side per-VM process RSS taken separately");
     Ok(())
 }
 

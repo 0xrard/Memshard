@@ -19,9 +19,9 @@ MemShard keeps one loaded generation of the shared corpus and starts a separate 
 - `memshard query` and `memshard serve` send queries into the tenant VM. The guest server stays bound to `127.0.0.1`. `serve` requires `Authorization: Bearer <token>` unless `--no-auth` is set for a bench or local demo. On start, the router recovers a stale hold left by a crashed refresh.
 - `memshard status` prints tenants, the current Point, and worker memory from the virtax API.
 - `memshard bench` reprints the headline numbers with a **fair** cold baseline: a fresh VM that loads a **prebuilt** index from disk into RAM. The from-scratch number is still printed and labelled.
-- `memshard bench --sweep 2,4,8,12,16` measures host RAM ratio at each tenant count in one warm session and writes JSON plus CSV. It stops with a clear message if virtax refuses capacity.
+- `memshard bench --sweep 2,4,8,12,16` measures host RAM at each tenant count in one warm session and writes JSON plus CSV. Each point records worker `memory_in_use`, the baseline from before the loaded VM, net = host − baseline, ratio = net / one loaded VM, and nominal promised memory (`tenants × memory-gib`). Host `/proc/meminfo` is omitted because bench samples worker memory through the virtax API. If virtax refuses capacity, the sweep records the max tenants reached and the refusal reason, writes the rows collected so far, and exits 0.
 - `memshard down` lists, then deletes, only the resources this run created, including a kept previous generation.
-- `memshard refresh` builds a new generation Point, starts replacement tenants one at a time, copies each tenant's private docs, switches that tenant's route, then removes the old fork. Old tenants keep answering until their own route moves. `--keep-previous` (default on) retains at most one previous Point. `--canary <tenant>` moves that tenant first, probes it, and rolls the canary back if errors appear or p99 regresses past `--canary-max-p99-ratio`.
+- `memshard refresh` builds a new generation Point, starts replacement tenants one at a time, copies each tenant's private docs, switches that tenant's route, then removes the old fork. Old tenants keep answering until their own route moves. `--keep-previous` (default on) retains at most one previous Point. `--canary <tenant>` moves that tenant first, probes it, and rolls the canary back if errors appear or p99 regresses past `--canary-max-p99-ratio`. `--canary` can be combined with `--under-load`.
 - `memshard upgrade --guest-bin <path>` builds a new Point from the current corpus with that guest binary and rolls tenants the same way as refresh, including `--under-load`.
 - `memshard rollback` re-forks every tenant from the previous Point, rebases private docs written after the refresh, and prints timings.
 - `memshard diag mem <tenant>` records guest `/proc/meminfo`, serve RSS/Pss/Private_Dirty, slab, and page tables so a later host-side per-VM RSS sample can be correlated.
@@ -283,7 +283,7 @@ These are separate from the try-it path. Use the 2.5 GiB size for the headline b
 ./target/release/memshard down
 ```
 
-`--private-docs-mib` is off by default. `--under-load` starts a local router with `--no-auth` for the measurement window.
+`--private-docs-mib` is off by default. `--under-load` starts a local router with `--no-auth` for the measurement window. `--ingest-trim` is on by default: after each private ingest commit the guest syncs, drops private-file cache, and fstrims the private data mount when that is supported. Pass `--ingest-trim false` or `--no-ingest-trim` to compare without the extra trim.
 
 Quick shared-corpus bench:
 
@@ -303,6 +303,7 @@ Upgrade, rollback, canary, fork, and guest memory diagnosis:
 ./target/release/memshard upgrade --guest-bin target/release/memshard-guest --under-load --load-secs 20
 ./target/release/memshard rollback
 ./target/release/memshard refresh --dataset-gib 0.5 --canary t0 --canary-secs 20
+./target/release/memshard refresh --dataset-gib 0.5 --under-load --canary t0 --load-secs 20
 ./target/release/memshard tenant fork acme acme2
 ./target/release/memshard diag mem acme --step after-ingest
 ```
@@ -353,7 +354,7 @@ The API key file is `.virtax-state/api-key`. The `export` above reads it without
 
 `--canary-fail-inject` makes the new-generation canary guest return query errors so the auto-abort path can be demonstrated. `--keep-previous false` drops the previous Point after a successful refresh or upgrade. `down` still removes every kept Point and disk.
 
-Private ingest is chunked into 4 MiB batches. Temp ingest files live under `/var/lib/memshard`. The guest private writer uses one thread, Tantivy's minimum budget, and no merges, then drops the writer after each commit. The serve process sets glibc to return free heap after an ingest batch commit, not after every query. `--private-docs-mib` reports host `memory_in_use` before ingest and after a short settle, plus host delta / private bytes, and prints guest serve RSS, helper RSS, page cache, and `/tmp` usage at each ingest step.
+Private ingest is chunked into 4 MiB batches. Temp ingest files live under `/var/lib/memshard`. The guest private writer uses one thread, Tantivy's minimum budget, and no merges, then drops the writer after each commit. After each commit the guest also runs the ingest-trim steps when `--ingest-trim` is on: `sync`, `posix_fadvise` DONTNEED on the private files, `drop_caches` only if the guest serve process is root, and `fstrim` on the private data mount if the guest supports it. The serve process sets glibc to return free heap after an ingest batch commit, not after every query. `--private-docs-mib` reports host `memory_in_use` before ingest and after a short settle, plus host delta / private bytes, and prints guest serve RSS, helper RSS, page cache, and `/tmp` usage at each ingest step.
 
 ## Safety
 
