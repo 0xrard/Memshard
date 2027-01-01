@@ -26,6 +26,12 @@ pub struct Cli {
     /// Path to the compiled `memshard-guest` binary.
     #[arg(long, global = true)]
     pub guest_bin: Option<PathBuf>,
+    /// Seconds to wait for `/health` on a cold start that loads an index into RAM.
+    #[arg(long, global = true, default_value_t = 300)]
+    pub cold_health_secs: u64,
+    /// Seconds to wait for `/health` on a warm fork or a wake.
+    #[arg(long, global = true, default_value_t = 15)]
+    pub warm_health_secs: u64,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -82,6 +88,9 @@ pub enum Command {
     Refresh {
         #[arg(long, default_value_t = DEFAULT_DATASET_GIB)]
         dataset_gib: f64,
+        /// Seconds to wait for in-flight queries on an old fork after the route switches.
+        #[arg(long, default_value_t = 3)]
+        drain_secs: u64,
     },
 }
 

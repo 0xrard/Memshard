@@ -98,7 +98,7 @@ async fn run_inner(
     crate::ops::index_build(&build_cli).await?;
     let mut state = GenerationState::load(&cli.state_dir)?;
 
-    let fair_cold_ms = fair_cold(cluster.as_ref(), &state).await?;
+    let fair_cold_ms = fair_cold(cluster.as_ref(), &state, cli.cold_health_secs).await?;
     let scratch_cold_ms =
         scratch_cold(cluster.as_ref(), &state, &guest_bytes, dataset_bytes).await?;
 
@@ -110,12 +110,21 @@ async fn run_inner(
     for i in 0..tenants {
         let name = format!("t{i}");
         let t0 = Instant::now();
-        let record = start_tenant(cluster.as_ref(), &state, &name).await?;
+        let record =
+            start_tenant(cluster.as_ref(), &state, &name, &name, cli.warm_health_secs).await?;
         started.push(t0.elapsed().as_millis() as u64);
         let dirty_before =
             guest::private_dirty_kb(cluster.as_ref(), &record.machine_id, run_id).await?;
         let q0 = Instant::now();
-        guest::query_once(cluster.as_ref(), &record.machine_id, "alpha", 10, run_id).await?;
+        guest::query_once(
+            cluster.as_ref(),
+            &record.machine_id,
+            "alpha",
+            10,
+            run_id,
+            cli.warm_health_secs,
+        )
+        .await?;
         first_query.push(q0.elapsed().as_millis() as u64);
         let dirty_after_first =
             guest::private_dirty_kb(cluster.as_ref(), &record.machine_id, run_id).await?;
@@ -232,7 +241,11 @@ async fn run_inner(
     Ok(())
 }
 
-async fn fair_cold(cluster: &dyn ClusterApi, state: &GenerationState) -> Result<u64> {
+async fn fair_cold(
+    cluster: &dyn ClusterApi,
+    state: &GenerationState,
+    cold_health_secs: u64,
+) -> Result<u64> {
     let run_id = &state.run_id;
     measure::require_capacity(cluster, state.memory_gib, "fair cold").await?;
     let net = cluster
@@ -274,8 +287,13 @@ async fn fair_cold(cluster: &dyn ClusterApi, state: &GenerationState) -> Result<
     // Disk already holds the guest binary and the prebuilt on-disk index.
     // serve --ram loads that index from disk into a RAM directory.
     guest::start_server(cluster, &machine.id, run_id).await?;
-    guest::wait_health(cluster, &machine.id, run_id).await?;
-    guest::query_once(cluster, &machine.id, "alpha", 10, run_id).await?;
+    let cold = guest::health_timeout_secs(
+        guest::HealthKind::Cold,
+        cold_health_secs,
+        guest::DEFAULT_WARM_HEALTH_SECS,
+    );
+    guest::wait_health(cluster, &machine.id, run_id, cold).await?;
+    guest::query_once(cluster, &machine.id, "alpha", 10, run_id, cold).await?;
     let ms = started.elapsed().as_millis() as u64;
     cluster.stop_machine(&machine.id, run_id).await?;
     cluster.remove_machine(&machine.id, run_id).await?;

@@ -1,11 +1,30 @@
 //! Guest install, health, and query helpers. Every call is ownership-checked
 //! by the live cluster implementation.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use memshard_killtest::cluster::ClusterApi;
 use memshard_killtest::config::{GUEST_BIN_IN_GUEST, GUEST_DATA_DIR, QUERY_PORT};
+
+pub const DEFAULT_COLD_HEALTH_SECS: u64 = 300;
+pub const DEFAULT_WARM_HEALTH_SECS: u64 = 15;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HealthKind {
+    /// Fresh VM loading a prebuilt or newly built index into RAM.
+    Cold,
+    /// Fork from a Point, or a wake of an already-loaded guest.
+    Warm,
+}
+
+/// Cold starts get the long timeout. Warm forks keep a short timeout.
+pub fn health_timeout_secs(kind: HealthKind, cold_secs: u64, warm_secs: u64) -> u64 {
+    match kind {
+        HealthKind::Cold => cold_secs.max(1),
+        HealthKind::Warm => warm_secs.max(1),
+    }
+}
 
 pub async fn wait_guest_ready(cluster: &dyn ClusterApi, machine: &str, run_id: &str) -> Result<()> {
     for _ in 0..40 {
@@ -154,8 +173,14 @@ pub async fn start_server_from(
 }
 
 /// Health only. Does not search the index.
-pub async fn wait_health(cluster: &dyn ClusterApi, machine: &str, run_id: &str) -> Result<()> {
-    for _ in 0..40 {
+pub async fn wait_health(
+    cluster: &dyn ClusterApi,
+    machine: &str,
+    run_id: &str,
+    timeout_secs: u64,
+) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    loop {
         let result = cluster
             .exec(
                 machine,
@@ -173,9 +198,11 @@ pub async fn wait_health(cluster: &dyn ClusterApi, machine: &str, run_id: &str) 
         if matches!(result, Ok((0, _))) {
             return Ok(());
         }
+        if Instant::now() >= deadline {
+            bail!("query server on {machine} did not become ready within {timeout_secs}s");
+        }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    bail!("query server on {machine} did not become ready")
 }
 
 pub async fn query_once(
@@ -184,8 +211,9 @@ pub async fn query_once(
     q: &str,
     n: u32,
     run_id: &str,
+    health_timeout_secs: u64,
 ) -> Result<String> {
-    wait_health(cluster, machine, run_id).await?;
+    wait_health(cluster, machine, run_id, health_timeout_secs).await?;
     let n = n.to_string();
     let (code, out) = cluster
         .exec(
@@ -262,4 +290,18 @@ async fn read_smaps(cluster: &dyn ClusterApi, machine: &str, run_id: &str) -> Re
         bail!("smaps failed: {out}");
     }
     serde_json::from_str(out.trim()).context("parse smaps")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeout_selection_is_long_for_cold_and_short_for_warm() {
+        assert_eq!(health_timeout_secs(HealthKind::Cold, 300, 15), 300);
+        assert_eq!(health_timeout_secs(HealthKind::Warm, 300, 15), 15);
+        assert_eq!(health_timeout_secs(HealthKind::Cold, 0, 15), 1);
+        assert_eq!(DEFAULT_COLD_HEALTH_SECS, 300);
+        assert_eq!(DEFAULT_WARM_HEALTH_SECS, 15);
+    }
 }

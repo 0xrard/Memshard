@@ -48,6 +48,9 @@ fn command_name(command: &Command) -> String {
         Command::Status => "status".into(),
         Command::Down { list_only } => format!("down list_only={list_only}"),
         Command::Bench { tenants, .. } => format!("bench --tenants {tenants}"),
-        Command::Refresh { dataset_gib } => format!("refresh --dataset-gib {dataset_gib}"),
+        Command::Refresh {
+            dataset_gib,
+            drain_secs,
+        } => format!("refresh --dataset-gib {dataset_gib} --drain-secs {drain_secs}"),
     }
 }

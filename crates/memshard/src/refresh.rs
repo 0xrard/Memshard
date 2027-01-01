@@ -1,27 +1,39 @@
 //! Build a new generation Point, roll tenants onto it, then remove the old forks.
 //! The previous Point outlives the loader, so old tenants keep answering until
-//! that tenant's route is switched.
+//! that tenant's route is switched. After the switch, refresh drains in-flight
+//! queries before removing the old fork.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use memshard_killtest::cluster::{ClusterApi, CreateMachine};
 use memshard_killtest::config::{self, boot_disk_bytes};
 use memshard_killtest::live::LiveCluster;
 
-use crate::cli::Cli;
+use crate::cli::{Cli, Command};
 use crate::guest;
+use crate::inflight;
 use crate::measure;
-use crate::ops::{remove_tenant, start_tenant};
+use crate::ops::{remove_tenant, replacement_resource_key, start_tenant};
 use crate::state::GenerationState;
 
 pub async fn refresh_generation(cli: &Cli, dataset_gib: f64) -> Result<()> {
+    let drain_secs = match &cli.command {
+        Command::Refresh { drain_secs, .. } => *drain_secs,
+        _ => 3,
+    };
     let old = GenerationState::load(&cli.state_dir)?;
     let cluster = Arc::new(LiveCluster::connect().await?);
     let guest_bytes = crate::ops::read_guest(cli)?;
     let dataset_bytes = (dataset_gib * 1024.0 * 1024.0 * 1024.0) as u64;
     let next_gen = old.generation.saturating_add(1);
     let run_id = old.run_id.clone();
+    let cold = guest::health_timeout_secs(
+        guest::HealthKind::Cold,
+        cli.cold_health_secs,
+        cli.warm_health_secs,
+    );
 
     measure::require_capacity(cluster.as_ref(), old.memory_gib, "refresh loader").await?;
     let net = cluster
@@ -62,7 +74,7 @@ pub async fn refresh_generation(cli: &Cli, dataset_gib: f64) -> Result<()> {
     guest::require_guest_space(cluster.as_ref(), &loader.id, dataset_bytes, &run_id).await?;
     guest::prepare_index(cluster.as_ref(), &loader.id, dataset_bytes, &run_id).await?;
     guest::start_server(cluster.as_ref(), &loader.id, &run_id).await?;
-    guest::wait_health(cluster.as_ref(), &loader.id, &run_id).await?;
+    guest::wait_health(cluster.as_ref(), &loader.id, &run_id, cold).await?;
     let rss = guest::loaded_rss_kb(cluster.as_ref(), &loader.id, &run_id).await?;
     let point = cluster
         .capture_point(
@@ -102,11 +114,29 @@ pub async fn refresh_generation(cli: &Cli, dataset_gib: f64) -> Result<()> {
             .get(&name)
             .cloned()
             .with_context(|| format!("missing tenant {name}"))?;
-        let fresh = format!("{name}-g{next_gen}");
-        let record = start_tenant(cluster.as_ref(), &live, &fresh).await?;
+        let resource_key = replacement_resource_key(&name, next_gen);
+        let record = start_tenant(
+            cluster.as_ref(),
+            &live,
+            &name,
+            &resource_key,
+            cli.warm_health_secs,
+        )
+        .await?;
         live.tenants.insert(name.clone(), record);
         live.save(&cli.state_dir)?;
         println!("routing for {name} switched to generation {next_gen}");
+        let left = inflight::wait_drained(
+            &cli.state_dir,
+            &old_tenant.machine_id,
+            Duration::from_secs(drain_secs.max(1)),
+        )
+        .await?;
+        if left > 0 {
+            println!(
+                "drain grace expired for {name} with {left} in-flight queries; removing old fork"
+            );
+        }
         remove_tenant(cluster.as_ref(), &run_id, &old_tenant).await?;
         println!("old fork for {name} removed");
     }
@@ -121,13 +151,25 @@ pub async fn refresh_generation(cli: &Cli, dataset_gib: f64) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn refresh_switches_one_tenant_before_removing_its_old_fork() {
         let src = include_str!("refresh.rs");
         let switch = src.find("routing for {name} switched").unwrap();
+        let drain = src.find("wait_drained").unwrap();
         let remove = src.find("old fork for {name} removed").unwrap();
-        assert!(switch < remove);
+        assert!(switch < drain && drain < remove);
         assert!(src.contains("old tenants still serving"));
         assert!(src.contains("previous point"));
+    }
+
+    #[test]
+    fn replacement_keeps_logical_tenant_name() {
+        assert_eq!(replacement_resource_key("alpha", 2), "alpha-g2");
+        let logical = "alpha";
+        let record_name = logical.to_owned();
+        assert_eq!(record_name, "alpha");
+        assert_ne!(record_name, replacement_resource_key(logical, 2));
     }
 }

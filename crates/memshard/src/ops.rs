@@ -42,7 +42,7 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
         Command::Status => status(&cli).await,
         Command::Down { list_only } => down(&cli, *list_only).await,
         Command::Bench { .. } => crate::bench::run(&cli).await,
-        Command::Refresh { dataset_gib } => refresh(&cli, *dataset_gib).await,
+        Command::Refresh { dataset_gib, .. } => refresh(&cli, *dataset_gib).await,
     }
 }
 
@@ -150,7 +150,12 @@ async fn index_build_inner(cluster: &dyn ClusterApi, spec: &IndexBuildSpec<'_>) 
     guest::require_guest_space(cluster, &loader.id, spec.dataset_bytes, spec.run_id).await?;
     guest::prepare_index(cluster, &loader.id, spec.dataset_bytes, spec.run_id).await?;
     guest::start_server(cluster, &loader.id, spec.run_id).await?;
-    guest::wait_health(cluster, &loader.id, spec.run_id).await?;
+    let cold = guest::health_timeout_secs(
+        guest::HealthKind::Cold,
+        spec.cli.cold_health_secs,
+        spec.cli.warm_health_secs,
+    );
+    guest::wait_health(cluster, &loader.id, spec.run_id, cold).await?;
     let rss = guest::loaded_rss_kb(cluster, &loader.id, spec.run_id).await?;
     println!("loaded index RSS: {rss} KiB");
     let after_load = measure::sum_used(&cluster.nodes().await?);
@@ -212,27 +217,37 @@ async fn tenant_add(cli: &Cli, name: &str) -> Result<()> {
         bail!("tenant {name} already exists");
     }
     let cluster = connect_live().await?;
-    let record = start_tenant(cluster.as_ref(), &state, &name).await?;
+    let record = start_tenant(cluster.as_ref(), &state, &name, &name, cli.warm_health_secs).await?;
     state.tenants.insert(name.clone(), record);
     state.save(&cli.state_dir)?;
     println!("tenant {name} ready");
     Ok(())
 }
 
+pub fn replacement_resource_key(logical_name: &str, generation: u32) -> String {
+    format!("{logical_name}-g{generation}")
+}
+
 pub async fn start_tenant(
     cluster: &dyn ClusterApi,
     state: &GenerationState,
-    name: &str,
+    logical_name: &str,
+    resource_key: &str,
+    warm_health_secs: u64,
 ) -> Result<TenantRecord> {
     let run_id = &state.run_id;
-    measure::require_capacity(cluster, state.memory_gib, &format!("tenant {name}")).await?;
+    measure::require_capacity(cluster, state.memory_gib, &format!("tenant {logical_name}")).await?;
     let net = cluster
-        .create_network(&resource(run_id, &format!("net-{name}")), run_id, "tenant")
+        .create_network(
+            &resource(run_id, &format!("net-{resource_key}")),
+            run_id,
+            "tenant",
+        )
         .await?;
     let boot = cluster
         .point_boot_disk(
             &state.point_id,
-            &resource(run_id, &format!("boot-{name}")),
+            &resource(run_id, &format!("boot-{resource_key}")),
             run_id,
         )
         .await?;
@@ -240,7 +255,7 @@ pub async fn start_tenant(
     let machine = cluster
         .create_machine(
             CreateMachine {
-                name: resource(run_id, &format!("t-{name}")),
+                name: resource(run_id, &format!("t-{resource_key}")),
                 role: "tenant".into(),
                 boot_disk: boot.id.clone(),
                 data_disk: None,
@@ -253,13 +268,18 @@ pub async fn start_tenant(
             run_id,
         )
         .await?;
-    guest::wait_health(cluster, &machine.id, run_id).await?;
+    let warm = guest::health_timeout_secs(
+        guest::HealthKind::Warm,
+        guest::DEFAULT_COLD_HEALTH_SECS,
+        warm_health_secs,
+    );
+    guest::wait_health(cluster, &machine.id, run_id, warm).await?;
     println!(
-        "tenant {name} started in {} ms",
+        "tenant {logical_name} started in {} ms",
         started.elapsed().as_millis()
     );
     Ok(TenantRecord {
-        name: name.to_owned(),
+        name: logical_name.to_owned(),
         machine_id: machine.id,
         machine_name: machine.name,
         network_id: net.id,
@@ -297,7 +317,13 @@ pub async fn ensure_awake(
         cluster
             .wake_machine(&record.machine_id, &state.run_id)
             .await?;
-        guest::wait_health(cluster, &record.machine_id, &state.run_id).await?;
+        guest::wait_health(
+            cluster,
+            &record.machine_id,
+            &state.run_id,
+            guest::DEFAULT_WARM_HEALTH_SECS,
+        )
+        .await?;
         if let Some(live) = state.tenants.get_mut(tenant) {
             live.hibernated = false;
         }
@@ -388,12 +414,25 @@ pub async fn query_tenant(cli: &Cli, tenant: &str, q: &str, n: u32) -> Result<St
         .get(&tenant)
         .cloned()
         .with_context(|| format!("unknown tenant {tenant}"))?;
-    let body = guest::query_once(cluster.as_ref(), &record.machine_id, q, n, &state.run_id).await?;
-    if let Some(live) = state.tenants.get_mut(&tenant) {
-        live.last_query_unix = now_unix();
-        live.hibernated = false;
-    }
-    state.save(&cli.state_dir)?;
+    let warm = guest::health_timeout_secs(
+        guest::HealthKind::Warm,
+        cli.cold_health_secs,
+        cli.warm_health_secs,
+    );
+    let body = guest::query_once(
+        cluster.as_ref(),
+        &record.machine_id,
+        q,
+        n,
+        &state.run_id,
+        warm,
+    )
+    .await?;
+    let mut hibernated = std::collections::BTreeMap::new();
+    hibernated.insert(tenant.clone(), false);
+    let mut last_query = std::collections::BTreeMap::new();
+    last_query.insert(tenant, now_unix());
+    GenerationState::merge_runtime_fields(&cli.state_dir, &hibernated, &last_query)?;
     Ok(body)
 }
 
