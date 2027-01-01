@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/memshard-guest", "crates/memshard-killtest"]
+members = ["crates/memshard-guest", "crates/memshard-killtest", "crates/memshard"]
 
 [workspace.package]
 edition = "2021"
-license = "Apache-2.0"
+license = "MIT"
 rust-version = "1.100"
 publish = false
 
